@@ -1,6 +1,6 @@
 interface:
-  display_name: "Gemini-ego"
-  short_description: "Send tasks to Gemini Web via ego-browser with a global SQLite queue, tab reuse, and safe response polling"
-  default_prompt: "Use $gemini-ego to check Gemini conversation status."
+  display_name: "Agent Gemini Web Bridge"
+  short_description: "Bridge any local AI agent to Gemini Web via ego-browser with a global SQLite queue, single-tab reuse, and fail-closed safety guards"
+  default_prompt: "Use $agent-gemini-web-bridge to check Gemini Web conversation status."
 policy:
   allow_implicit_invocation: false

@@ -1,40 +1,48 @@
-# gemini-ego
+# agent-gemini-web-bridge
 
-A safe, queued CLI & AI Agent Skill for driving **Gemini Web** through [ego-browser](https://ego.dev) (`ego-lite`), featuring a per-user SQLite job queue, single-tab reuse, serial paste with parallel generation, idempotent request deduplication, and fail-closed safety guards.
+**Let any local AI agent call Gemini Web directly through your logged-in browser — no API key, no OAuth headaches.**
 
-## Key Features
+> **让本机任意 AI Agent（Claude Code / Codex / Antigravity / Cursor / CLI 脚本）直接调用已登录的网页端 Gemini。**
+> 特别适用于 **本机 Antigravity / Gemini CLI 无法登录、账号风控受限、API 额度耗尽，或需要零额外 API 成本调用 Gemini Ultra / Neon 网页任务模式** 的各类场景。
 
-- **Global Per-User Queue (`limit=9`, `sendLimit=1`)**: Multiple projects or agent sessions share one SQLite queue (`~/.local/state/gemini-ego/jobs.sqlite3`). Submissions are serialized (`sendLimit=1`), then the tab is immediately released via sidebar navigation so up to `limit` Gemini tasks generate concurrently in the background without spawning extra browser tabs.
-- **Zero-Duplicate Idempotency**: Every submission accepts a caller-supplied `--request <uuid>` fingerprinted with SHA-256 over `(conversation_id, message)`. Crashes or disconnects never cause blind re-sends.
-- **Single-Tab Reuse & Draft Protection**: Reuses an existing idle Gemini tab in your configured browser profile; refuses to overwrite drafts, interrupt unknown active chats, or close user tabs.
-- **Fail-Closed Safety Gates**:
-  - Verifies browser profile ID/name, logged-in account markers, Task mode, and target model before pasting.
-  - Detects Google verification/reCAPTCHA (`verification`) and Gemini Task handoff consent dialogs (`consent`), immediately handing the browser back to the user and halting queued sends until explicitly resolved (`resolve <job> --confirmed-inactive`).
-  - Verifies exact pasted text and unobstructed send button before clicking once, then waits up to 45s for a durable turn receipt.
+---
+
+## Why Use This?
+
+- **Works When Local Gemini / Antigravity Can't Sign In**: Reuses your already-signed-in Gemini Web session in [ego-browser](https://ego.dev) (`ego-lite`) — bypasses local IDE/CLI OAuth failures without scraping cookies or stealing tokens.
+- **Universal Local Agent Interface**: Works out of the box as a standalone CLI (`scripts/gemini`) **and** as an Agent Skill (`SKILL.md` + `agents/openai.yaml`) for Claude Code, Codex, Antigravity, OpenCode, or custom Python/shell orchestrators.
+- **Zero Extra API Cost**: Leverages your existing Gemini Web subscription (e.g., Gemini Ultra / Neon Task mode) with multi-task concurrency.
+- **Global Per-User Queue (`limit=9`, `sendLimit=1`)**: Multiple local agents and projects share one SQLite queue (`~/.local/state/gemini-ego/jobs.sqlite3`). Pasting/submitting is strictly serialized (`sendLimit=1`), then the tab is released via sidebar switching so up to `limit` Gemini tasks generate concurrently in the background **without spawning extra tabs**.
+- **Fail-Closed Safety Guards**:
+  - Verifies browser Profile ID/name, logged-in account markers, Task mode, and target model before pasting.
+  - Protects existing drafts and unknown busy chats; never closes user tabs.
+  - SHA-256 request idempotency (`--request <uuid>`) prevents duplicate sends across crashes or timeouts.
+  - Detects Google reCAPTCHA (`verification`) and Gemini Task handoff consent dialogs (`consent`), immediately handing control back to the user and halting queued sends until resolved (`resolve <job> --confirmed-inactive`).
 - **Bilingual UI Support**: Works with both English and Chinese Gemini Web interfaces (`Send`/`发送`, `Tasks`/`任务`, `Copy`/`复制`, etc.).
-- **Agent Skill Ready**: Includes `SKILL.md` and `agents/openai.yaml` for Codex, Claude Code, Antigravity, and other Agent Skills runtimes.
+
+---
 
 ## Prerequisites
 
 - macOS / Linux with Python 3.10+ and Node.js 18+
-- `ego-browser` (`ego-lite`) installed and signed into Gemini in a browser profile
+- `ego-browser` (`ego-lite`) installed and signed into [Gemini Web](https://gemini.google.com/app) in a browser profile
 
 ## Installation
 
-Clone into your skills directory (e.g. `~/.codex/skills/gemini-ego` or `~/.gemini/config/skills/gemini-ego`):
+Clone into your agent skills directory (for example `~/.codex/skills/agent-gemini-web-bridge` or `~/.gemini/config/skills/agent-gemini-web-bridge`):
 
 ```bash
-git clone https://github.com/B1lli/gemini-ego.git ~/.codex/skills/gemini-ego
-chmod +x ~/.codex/skills/gemini-ego/scripts/gemini
+git clone https://github.com/B1lli/agent-gemini-web-bridge.git ~/.codex/skills/agent-gemini-web-bridge
+chmod +x ~/.codex/skills/agent-gemini-web-bridge/scripts/gemini
 ```
 
 ## Configuration
 
-Copy `config.example.json` to `~/.config/gemini-ego/config.json` and adjust to match your `ego-browser` profile:
+Copy `config.example.json` to `~/.config/agent-gemini-web-bridge/config.json` and match your `ego-browser` profile:
 
 ```bash
-mkdir -p ~/.config/gemini-ego
-cp ~/.codex/skills/gemini-ego/config.example.json ~/.config/gemini-ego/config.json
+mkdir -p ~/.config/agent-gemini-web-bridge
+cp ~/.codex/skills/agent-gemini-web-bridge/config.example.json ~/.config/agent-gemini-web-bridge/config.json
 ```
 
 ```json
@@ -50,19 +58,19 @@ cp ~/.codex/skills/gemini-ego/config.example.json ~/.config/gemini-ego/config.js
 
 | Field | Env Var Override | Default | Description |
 |---|---|---|---|
-| `baseUrl` | `GEMINI_EGO_BASE_URL` | `https://gemini.google.com/app` | Gemini base URL (use `https://gemini.google.com/u/1/app` for secondary Google accounts) |
+| `baseUrl` | `GEMINI_EGO_BASE_URL` | `https://gemini.google.com/app` | Gemini base URL (use `https://gemini.google.com/u/1/app` for a secondary Google account) |
 | `profileId` | `GEMINI_EGO_PROFILE_ID` | `Default` | Target `ego-browser` profile ID |
 | `profileName` | `GEMINI_EGO_PROFILE_NAME` | `""` | Optional exact profile display name guard |
-| `accountMatch` | `GEMINI_EGO_ACCOUNT_MATCH` | `["Ultra"]` | Substrings (comma-separated in env) that must appear in Gemini's account menu; set `[]` to skip tier/name matching |
+| `accountMatch` | `GEMINI_EGO_ACCOUNT_MATCH` | `["Ultra"]` | Required substrings (comma-separated in env) in Gemini's account menu; set `[]` to skip tier/name checks |
 | `model` | `GEMINI_EGO_MODEL` | `Neon` | Target model label to select/verify; set `""` to skip model switching |
 | `requireTaskMode` | `GEMINI_EGO_TASK_MODE` | `true` | Enforce Gemini Task mode (`true`/`false`) |
 
 ## Usage
 
 ```bash
-g="$HOME/.codex/skills/gemini-ego/scripts/gemini"
+g="$HOME/.codex/skills/agent-gemini-web-bridge/scripts/gemini"
 
-# Inspect available task spaces in the configured profile (read-only)
+# Read-only check of available task spaces in the configured profile
 "$g" diagnose
 
 # List loaded sidebar conversations
@@ -74,7 +82,7 @@ req="$(uuidgen)"
 Summarize the key trade-offs of SQLite WAL mode.
 EOF
 
-# Enqueue multiple concurrent tasks and collect them
+# Enqueue multiple concurrent tasks from any local agent or script
 r1="$(uuidgen)"; r2="$(uuidgen)"
 "$g" send --request "$r1" --enqueue <<'EOF'
 Task 1 prompt...
@@ -95,28 +103,28 @@ EOF
 # Adjust max concurrent active jobs (default 9)
 "$g" config --limit 6
 
-# Resolve a blocked job (uncertain / verification / consent / paused) after manual inspection
+# Resolve a blocked job (uncertain / verification / consent / paused) after manual browser check
 "$g" resolve "$req" --confirmed-inactive
 ```
 
 ## Architecture
 
 ```
-Caller / Agent
+Any Local AI Agent (Claude Code / Codex / Antigravity / Cursor / CLI)
    │  (stdin prompt + --request UUID)
    ▼
 scripts/gemini  ──► ~/.local/state/gemini-ego/jobs.sqlite3 (0700 private state)
    │  (detached per-job worker + flock)
    ▼
 ego-browser nodejs + scripts/browser.js
-   ├─► Serial paste & receipt capture (sendLimit=1, 3s post-paste guard)
-   ├─► Sidebar switch & release tab (never opens extra tabs, never closes user tabs)
-   └─► Parallel generation polling up to `limit` slots
+   ├─► Serial native paste & turn receipt capture (sendLimit=1, 3s guard)
+   ├─► Sidebar switch & release tab (single-tab reuse, never closes user tabs)
+   └─► Parallel background generation & polling up to `limit` slots
 ```
 
 ## Running Tests
 
-The offline regression suite runs inside an isolated temporary `HOME` with a local stub `ego-browser` — zero live browser traffic:
+The offline regression suite runs in an isolated temporary `HOME` with a local stub `ego-browser` — zero live browser traffic:
 
 ```bash
 ./tests/run

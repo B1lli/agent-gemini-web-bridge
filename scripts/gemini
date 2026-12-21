@@ -5,7 +5,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT=Path.home()/".local/state/gemini-ego"
-CONFIG_FILE=Path.home()/".config/gemini-ego/config.json"
+CONFIG_FILES=[
+    Path.home()/".config/agent-gemini-web-bridge/config.json",
+    Path.home()/".config/gemini-ego/config.json",
+]
 SCRIPT=Path(__file__).resolve()
 ACTIVE=("sending","generating","uncertain","paused")
 EGO=["ego-browser","nodejs"]
@@ -23,15 +26,17 @@ def load_config():
         "model":"Neon",
         "requireTaskMode":True,
     }
-    if CONFIG_FILE.exists():
-        try:
-            saved=json.loads(CONFIG_FILE.read_text())
-            if isinstance(saved,dict):
-                for k in cfg:
-                    if k in saved and saved[k] is not None:
-                        cfg[k]=saved[k]
-        except Exception:
-            pass
+    for cfg_file in CONFIG_FILES:
+        if cfg_file.exists():
+            try:
+                saved=json.loads(cfg_file.read_text())
+                if isinstance(saved,dict):
+                    for k in cfg:
+                        if k in saved and saved[k] is not None:
+                            cfg[k]=saved[k]
+                break
+            except Exception:
+                pass
     if os.environ.get("GEMINI_EGO_BASE_URL"):
         cfg["baseUrl"]=os.environ["GEMINI_EGO_BASE_URL"].strip().rstrip("/")
     if os.environ.get("GEMINI_EGO_PROFILE_ID"):
