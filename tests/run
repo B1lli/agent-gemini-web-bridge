@@ -1,0 +1,20 @@
+#!/bin/sh
+# Isolated temporary HOME, copied CLI and local fake ego-browser. No live traffic.
+set -eu
+source_dir=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d /tmp/gemini-ego-regression.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir -p fake home projectA projectB projectC gemini-ego/scripts
+cp "$source_dir/scripts/gemini" "$source_dir/scripts/browser.js" gemini-ego/scripts/
+cp "$source_dir/tests/ego-stub" fake/ego-browser
+chmod +x fake/ego-browser
+cp "$source_dir/tests/"*.py "$source_dir/tests/browser-test.mjs" .
+export HOME="$work/home" PATH="$work/fake:$PATH"
+mkdir -p "$HOME/.local/state/gemini-ego"
+test "$(command -v ego-browser)" = "$work/fake/ego-browser"
+(cd gemini-ego/scripts && node ../../browser-test.mjs)
+python3 test.py burst
+python3 test.py other
+python3 recovery.py
+python3 checks.py

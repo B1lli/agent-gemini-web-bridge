@@ -1,0 +1,8 @@
+{
+  "baseUrl": "https://gemini.google.com/app",
+  "profileId": "Default",
+  "profileName": "",
+  "accountMatch": ["Ultra"],
+  "model": "Neon",
+  "requireTaskMode": true
+}

@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Per-user Gemini Web queue over ego-browser. A detached worker owns each pending job."""
+import argparse, fcntl, hashlib, json, os, sqlite3, subprocess, sys, time, uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT=Path.home()/".local/state/gemini-ego"
+CONFIG_FILE=Path.home()/".config/gemini-ego/config.json"
+SCRIPT=Path(__file__).resolve()
+ACTIVE=("sending","generating","uncertain","paused")
+EGO=["ego-browser","nodejs"]
+os.umask(0o077)
+
+def emit(value):
+    print(json.dumps(value,ensure_ascii=False),flush=True)
+
+def load_config():
+    cfg={
+        "baseUrl":"https://gemini.google.com/app",
+        "profileId":"Default",
+        "profileName":"",
+        "accountMatch":["Ultra"],
+        "model":"Neon",
+        "requireTaskMode":True,
+    }
+    if CONFIG_FILE.exists():
+        try:
+            saved=json.loads(CONFIG_FILE.read_text())
+            if isinstance(saved,dict):
+                for k in cfg:
+                    if k in saved and saved[k] is not None:
+                        cfg[k]=saved[k]
+        except Exception:
+            pass
+    if os.environ.get("GEMINI_EGO_BASE_URL"):
+        cfg["baseUrl"]=os.environ["GEMINI_EGO_BASE_URL"].strip().rstrip("/")
+    if os.environ.get("GEMINI_EGO_PROFILE_ID"):
+        cfg["profileId"]=os.environ["GEMINI_EGO_PROFILE_ID"].strip()
+    if "GEMINI_EGO_PROFILE_NAME" in os.environ:
+        cfg["profileName"]=os.environ["GEMINI_EGO_PROFILE_NAME"].strip()
+    if "GEMINI_EGO_ACCOUNT_MATCH" in os.environ:
+        raw=os.environ["GEMINI_EGO_ACCOUNT_MATCH"].strip()
+        cfg["accountMatch"]=[x.strip() for x in raw.split(",") if x.strip()] if raw else []
+    if "GEMINI_EGO_MODEL" in os.environ:
+        cfg["model"]=os.environ["GEMINI_EGO_MODEL"].strip()
+    if "GEMINI_EGO_TASK_MODE" in os.environ:
+        cfg["requireTaskMode"]=os.environ["GEMINI_EGO_TASK_MODE"].strip().lower() not in ("0","false","no","off")
+    return cfg
+
+def browser(action, cid="", wait=0, turn=None, message=None, space=None, receipt=None, reuse=False, tab=None):
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if reuse:
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab)
+    with (ROOT/"page.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab)
+
+def recent_spaces():
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return []
+    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        return [r[0] for r in conn.execute("SELECT space FROM jobs WHERE sent IS NOT NULL ORDER BY seq DESC LIMIT 64")]
+    finally:
+        conn.close()
+
+def active_chats():
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return []
+    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        return [r[0] for r in conn.execute("SELECT DISTINCT cid FROM jobs WHERE status='generating' AND cid!=''")]
+    finally:
+        conn.close()
+
+def operate(action,cid,wait,turn,message,space,receipt,reuse,tab):
+    name=space or uuid.uuid4().hex[:16]
+    cache=ROOT/"last-space"
+    preferred=int(cache.read_text()) if cache.exists() and cache.read_text().isdigit() else None
+    payload=dict(config=load_config(),knownSpaces=recent_spaces(),activeChats=active_chats(),preferred=preferred,action=action,id=cid,wait=wait,turn=turn,message=message,space=name,reuse=reuse,tab=tab)
+    code="const args="+json.dumps(payload)+";\n"+SCRIPT.with_name("browser.js").read_text()
+    proc=subprocess.Popen(EGO,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,text=True)
+    proc.stdin.write(code)
+    proc.stdin.close()
+    result=None
+    for line in proc.stdout:
+        if line.startswith("RESULT "):
+            result=json.loads(line[7:])
+            if receipt and result.get("status")=="sent":
+                receipt(result)
+    rc=proc.wait()
+    if rc or not result:
+        return dict(status="failed",space=name,error="Browser interrupted. Inspect task space before retry.")
+    actual=(result.get("tab") or {}).get("spaceId",name)
+    if isinstance(actual,int) and result.get("status")!="failed":
+        tmp=cache.with_suffix("."+str(os.getpid()))
+        tmp.write_text(str(actual))
+        tmp.replace(cache)
+    if result.get("status")=="failed":
+        result["space"]=actual
+        if not result.get("tab") or result.get("submitting") or result.get("error") in ("Google verification required","Gemini task consent required"):
+            return result
+    finish=f'const t=await useTaskSpace({json.dumps(actual)});await t.finish({{keep:"all"}})'
+    cleanup=subprocess.run(EGO,input=finish,text=True,capture_output=True)
+    if cleanup.returncode:
+        result["cleanupSpace"]=actual
+    return result
+
+def init():
+    global db
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    db=sqlite3.connect(ROOT/"jobs.sqlite3",timeout=30,isolation_level=None)
+    db.row_factory=sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v INTEGER NOT NULL);
+    INSERT OR IGNORE INTO settings VALUES('limit',9);
+    CREATE TABLE IF NOT EXISTS jobs(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT UNIQUE, project TEXT, priority INTEGER,
+      cid TEXT, turn TEXT, status TEXT, message TEXT, fingerprint TEXT, sent TEXT, result TEXT,
+      created REAL, updated REAL, space TEXT);
+    CREATE INDEX IF NOT EXISTS by_status ON jobs(status,cid,seq);
+    """)
+
+@contextmanager
+def tx():
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+def get(job):
+    row=db.execute("SELECT * FROM jobs WHERE job=?",(job,)).fetchone()
+    if not row:
+        raise SystemExit("Unknown job")
+    return row
+
+def limit():
+    return db.execute("SELECT v FROM settings WHERE k='limit'").fetchone()[0]
+
+def change(job,status,**fields):
+    fields.update(status=status,updated=time.time())
+    db.execute("UPDATE jobs SET "+",".join(k+"=?" for k in fields)+" WHERE job=?",
+               [*fields.values(),job])
+
+def view(row,details=False):
+    obj={k:row[k] for k in ("job","project","priority","status","turn","created","updated")}
+    obj["id"]=row["cid"]
+    if details:
+        obj.update(json.loads(row["result"] or row["sent"] or "{}"))
+        obj["status"]=row["status"]
+        if row["status"] in ("uncertain","verification","consent","paused","failed","sending"):
+            obj["space"]=obj.get("space",row["space"])
+    return obj
+
+def claim(job):
+    with tx():
+        row=get(job)
+        if row["status"]!="queued":
+            return row["status"]
+        counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+        if counts.get("sending") or counts.get("uncertain") or counts.get("verification") or counts.get("consent") or sum(counts.get(s,0) for s in ACTIVE)>=limit():
+            return "queued"
+        # A priority boost never overtakes an earlier turn in the same chat.
+        first=db.execute("""SELECT j.job FROM jobs j WHERE j.status='queued'
+          AND (j.cid='' OR NOT EXISTS(SELECT 1 FROM jobs b WHERE b.cid=j.cid AND
+            (b.status IN ('sending','generating','paused','uncertain') OR
+             (b.status='queued' AND b.seq<j.seq))))
+          ORDER BY j.priority DESC,j.seq LIMIT 1""").fetchone()
+        if not first or first[0]!=job:
+            return "queued"
+        change(job,"sending",result=None)
+        return "sending"
+
+def worker(job):
+    row=get(job)
+    with (ROOT/("worker-"+str(row["seq"]))).open("a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        row=get(job)
+        if row["status"]=="sending":
+            # The original worker disappeared without a durable acknowledgement.
+            change(job,"uncertain",message=None)
+            return
+        while (status:=claim(job))=="queued":
+            time.sleep(.35)
+        if status not in ("sending","generating"):
+            return
+        try:
+            process(job,status)
+        except Exception as exc:
+            row=get(job)
+            change(job,"paused" if row["sent"] else "uncertain",
+                   message=None,result=json.dumps(dict(error=str(exc))))
+
+def has_pending_send():
+    counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+    if counts.get("sending"):
+        return True
+    if counts.get("uncertain") or counts.get("verification") or counts.get("consent") or sum(counts.get(s,0) for s in ACTIVE)>=limit():
+        return False
+    return bool(db.execute("""SELECT 1 FROM jobs j WHERE j.status='queued'
+      AND (j.cid='' OR NOT EXISTS(SELECT 1 FROM jobs b WHERE b.cid=j.cid AND
+        (b.status IN ('sending','generating','paused','uncertain') OR
+         (b.status='queued' AND b.seq<j.seq)))) LIMIT 1""").fetchone())
+
+def other_generating(job):
+    return bool(db.execute("SELECT 1 FROM jobs WHERE status='generating' AND job!=? LIMIT 1",(job,)).fetchone())
+
+def process(job,status):
+    row=get(job)
+    def received(r):
+        if not r.get("id") or not r.get("turn") or (row["cid"] and row["cid"]!=r["id"]):
+            raise ValueError("Unmatched receipt")
+        change(job,"generating",cid=r["id"],turn=r["turn"],sent=json.dumps(r),message=None)
+    if status=="sending":
+        while True:
+            res=browser("send",row["cid"],message=row["message"],space=row["space"],receipt=received)
+            if res.get("error")!="No idle Gemini tab" or res.get("submitting") is not False:
+                break
+            change(job,"queued",result=json.dumps({"waitingFor":"idle Gemini tab","diagnostic":res.get("diagnostic")} ))
+            time.sleep(4)
+            while (next_state:=claim(job))=="queued":
+                time.sleep(.35)
+            if next_state!="sending":
+                return
+        row=get(job)
+        if not row["sent"]:
+            safe=res.get("submitting") is False
+            if res.get("error")=="Gemini task consent required":
+                change(job,"consent",message=None,result=json.dumps(res))
+                return
+            if res.get("error")=="Google verification required":
+                change(job,"verification",message=None,result=json.dumps(res))
+                return
+            change(job,"failed" if safe else "uncertain",message=None,result=json.dumps(res))
+            return
+        if res.get("status") in ("completed","error","needs_input") and res.get("turn")==row["turn"]:
+            change(job,res["status"],result=json.dumps(res))
+            return
+    sent_info=json.loads(row["sent"])
+    tab=sent_info.get("tab")
+    shared=bool(tab and tab.get("spaceId") is not None)
+    if shared and status=="sending":
+        time.sleep(3)
+    while True:
+        if shared:
+            if has_pending_send():
+                time.sleep(2)
+                continue
+            poll_wait=0 if other_generating(job) else 10
+            res=browser("wait",row["cid"],wait=poll_wait,turn=row["turn"],space=row["space"],reuse=False)
+        else:
+            res=browser("wait",row["cid"],wait=240,turn=row["turn"],space=row["space"],reuse=True,tab=tab)
+        state=res["status"]
+        if state in ("completed","error","needs_input") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
+            change(job,state,result=json.dumps(res))
+            return
+        if shared and state=="failed" and res.get("error") in ("No idle Gemini tab","Page changed","Chat not found in sidebar"):
+            change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"diagnostic":res.get("diagnostic")}))
+            time.sleep(5)
+            continue
+        if state not in ("pending","generating"):
+            change(job,"paused",result=json.dumps(res))
+            return
+        time.sleep(8 if shared and other_generating(job) else 2)
+
+def kick():
+    for row in db.execute("SELECT job,seq FROM jobs WHERE status IN ('queued','sending','generating')"):
+        with (ROOT/("worker-"+str(row["seq"]))).open("a") as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            fcntl.flock(lock,fcntl.LOCK_UN)
+        subprocess.Popen([sys.executable,str(SCRIPT),"_worker",row["job"]],
+                         cwd=ROOT,start_new_session=True,stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+def enqueue(a,message):
+    job=a.request or uuid.uuid4().hex
+    fingerprint=hashlib.sha256(json.dumps([a.id,message]).encode()).hexdigest()
+    with tx():
+        old=db.execute("SELECT fingerprint FROM jobs WHERE job=?",(job,)).fetchone()
+        if old and old[0]!=fingerprint:
+            raise SystemExit("Request already used with different input")
+        if not old:
+            now=time.time()
+            db.execute("""INSERT INTO jobs(job,project,priority,cid,status,message,fingerprint,created,updated,space)
+                          VALUES(?,?,?,?,'queued',?,?,?,?,?)""",
+                       (job,Path.cwd().name,a.priority,a.id,message,fingerprint,now,now,uuid.uuid4().hex[:16]))
+    emit(dict(job=job,status=get(job)["status"],reused=bool(old)))
+    kick()
+    if a.enqueue:
+        return
+    follow(job,a.wait,True)
+
+def follow(job,seconds,submit=False):
+    end=None if submit else time.monotonic()+seconds
+    while True:
+        row=get(job)
+        if submit and row["status"]=="queued":
+            blocker=db.execute("SELECT job,status FROM jobs WHERE status IN ('verification','consent','uncertain') LIMIT 1").fetchone()
+            if blocker:
+                emit(dict(view(row),blockedBy=dict(blocker)))
+                return
+        if submit and row["sent"] and end is None:
+            emit(dict(json.loads(row["sent"]),job=job))
+            end=time.monotonic()+seconds
+        if row["status"] not in ("queued","sending","generating") or (end is not None and time.monotonic()>=end):
+            emit(view(row,True))
+            if row["status"] in ("failed","uncertain","verification","consent","paused","cancelled","error"):
+                sys.exit(1)
+            return
+        time.sleep(.3)
+
+def main():
+    if len(sys.argv)==3 and sys.argv[1]=="_worker":
+        init()
+        return worker(sys.argv[2])
+    parser=argparse.ArgumentParser()
+    sub=parser.add_subparsers(dest="action",required=True)
+    for action in ("list","all","send","wait","status","read","job","cancel","resume","resolve","queue","config","diagnose"):
+        p=sub.add_parser(action)
+        if action in ("status","read","wait"):
+            p.add_argument("id")
+        if action=="send":
+            p.add_argument("id",nargs="?",default="")
+            p.add_argument("--priority",type=int,default=0)
+            p.add_argument("--request")
+            p.add_argument("--enqueue",action="store_true")
+        if action in ("job","cancel","resume","resolve"):
+            p.add_argument("job")
+        if action=="resolve":
+            p.add_argument("--confirmed-inactive",action="store_true",required=True)
+        if action=="wait":
+            p.add_argument("--turn")
+        if action in ("send","wait","job","read","status"):
+            p.add_argument("--wait",type=int,default=300 if action in ("send","wait") else 0)
+        if action=="config":
+            p.add_argument("--limit",type=int)
+        if action=="queue":
+            p.add_argument("--history",action="store_true")
+    a=parser.parse_args()
+    if getattr(a,"wait",0)<0:
+        parser.error("invalid wait")
+    cid=getattr(a,"id","")
+    if cid and not cid.replace("-","").replace("_","").isalnum():
+        parser.error("invalid id")
+    if getattr(a,"turn",None) is not None and not a.turn.strip():
+        parser.error("empty turn")
+    if a.action=="diagnose":
+        # Metadata only. Never claim a space or evaluate a page here.
+        cfg=load_config()
+        report=ROOT/"availability.json"
+        previous=json.loads(report.read_text()) if report.exists() else {}
+        script="const known=new Set("+json.dumps(recent_spaces())+");const pid="+json.dumps(cfg["profileId"])+";"+"""const rows=(await listTaskSpaces()).filter(s=>s.profileId===pid)
+        console.log("SPACES "+JSON.stringify(rows.map(s=>({id:s.id,owner:s.ownership,
+            named:known.has(s.name)||s.name?.startsWith("Gemini-"),gemini:s.recentTabTitles?.some(t=>/Google Gemini|gemini\\.google\\.com/i.test(t))}))))"""
+        result=subprocess.run(EGO,input=script,text=True,capture_output=True,check=True)
+        spaces=next(json.loads(line[7:]) for line in (result.stdout+"\n"+result.stderr).splitlines() if line.startswith("SPACES "))
+        emit(dict(profileId=cfg["profileId"],spaces=spaces,lastProbe=previous))
+        return
+    if a.action in ("status","read","wait","list","all"):
+        res=browser(a.action,cid,getattr(a,"wait",0),getattr(a,"turn",None))
+        emit(res)
+        return int(res.get("status")=="failed")
+    init()
+    if a.action=="send":
+        if a.request is not None and (not a.request.strip() or len(a.request)>128):
+            parser.error("invalid request")
+        message=sys.stdin.read().rstrip("\n")
+        if not message.strip() or any(ord(c)<32 and c!="\n" for c in message):
+            parser.error("need nonempty text without tabs or control characters")
+        return enqueue(a,message)
+    if a.action=="config":
+        if a.limit is not None:
+            if a.limit<1:
+                parser.error("limit must be positive")
+            db.execute("UPDATE settings SET v=? WHERE k='limit'",(a.limit,))
+        emit(dict(limit=limit(),sendLimit=1))
+    elif a.action=="queue":
+        if not a.history:
+            kick()
+        where="" if a.history else "WHERE status IN ('queued','sending','generating','paused','uncertain','verification','consent')"
+        emit(dict(limit=limit(),sendLimit=1,jobs=[view(r) for r in db.execute("SELECT * FROM jobs "+where+" ORDER BY seq")]))
+    elif a.action=="job":
+        if get(a.job)["status"] in ("queued","generating"):
+            kick()
+        follow(a.job,a.wait)
+    else:
+        with tx():
+            row=get(a.job)
+            if a.action=="cancel":
+                if row["status"]!="queued":
+                    parser.error("only queued jobs can be cancelled")
+                change(a.job,"cancelled",message=None)
+            elif a.action=="resolve":
+                if row["status"] not in ("uncertain","verification","consent","paused"):
+                    parser.error("only blocked jobs may be resolved")
+                change(a.job,"closed")
+            elif row["status"]=="paused":
+                change(a.job,"generating",result=None)
+        if a.action!="cancel":
+            kick()
+        emit(view(get(a.job),True))
+
+if __name__=="__main__":
+    sys.exit(main())

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+import json,sys,time,os,random
+from pathlib import Path
+line=sys.stdin.readline()
+if not line.startswith('const args='):
+    sys.exit()
+a=json.loads(line[len('const args='):].split(';\n')[0])
+sys.stdin.read()
+def log(event):
+    with (Path.home()/'events').open('a') as f:
+        print(time.time(),event,key,cid,file=f)
+def out(**kw):
+    print('RESULT '+json.dumps(kw),flush=True)
+if a['action']=='send':
+    key=a['message']
+    cid=a['id'] or 'id'+key
+    log('begin')
+    time.sleep(.17)
+    assert len(a['space'])==16 and int(a['space'],16)>=0
+    if key=='consent':
+        out(status='failed',submitting=True,error='Gemini task consent required')
+        sys.exit()
+    if key=='captcha':
+        out(status='failed',submitting=False,error='Google verification required')
+        sys.exit()
+    if key=='crash':sys.exit(1)
+    if key=='failed':
+        out(status='failed',submitting=False)
+        sys.exit()
+    log('sent')
+    out(id=cid,turn=key,status='sent')
+    out(id=cid,turn=key,status='generating')
+else:
+    key=a['turn']
+    cid=a['id']
+    log('wait')
+    if key=='pause' and not (Path.home()/'ok').exists():
+        out(status='failed')
+        sys.exit()
+    time.sleep(5 if key.startswith("burst") else .65)
+    log('done')
+    out(id=cid,turn=key,status='completed',reply='reply'+key)
