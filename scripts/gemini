@@ -219,6 +219,14 @@ def has_pending_send():
 def other_generating(job):
     return bool(db.execute("SELECT 1 FROM jobs WHERE status='generating' AND job!=? LIMIT 1",(job,)).fetchone())
 
+TRANSIENT_OPEN_ERRORS=("Sidebar navigation timed out","Sidebar link obstructed")
+TRANSIENT_WAIT_SUBSTRINGS=("waitForFunction timed out","waitForSelector timed out","page.click timed out","intercepts pointer events","Browser interrupted")
+
+def is_transient_wait_error(err):
+    if not err:
+        return False
+    return err in TRANSIENT_OPEN_ERRORS or any(s in err for s in TRANSIENT_WAIT_SUBSTRINGS)
+
 def process(job,status):
     row=get(job)
     def received(r):
@@ -226,11 +234,17 @@ def process(job,status):
             raise ValueError("Unmatched receipt")
         change(job,"generating",cid=r["id"],turn=r["turn"],sent=json.dumps(r),message=None)
     if status=="sending":
+        nav_retries=0
         while True:
             res=browser("send",row["cid"],message=row["message"],space=row["space"],receipt=received)
-            if res.get("error")!="No idle Gemini tab" or res.get("submitting") is not False:
+            err=res.get("error")
+            retry_idle=err=="No idle Gemini tab"
+            retry_nav=err in TRANSIENT_OPEN_ERRORS and nav_retries<2
+            if not (retry_idle or retry_nav) or res.get("submitting") is not False:
                 break
-            change(job,"queued",result=json.dumps({"waitingFor":"idle Gemini tab","diagnostic":res.get("diagnostic")} ))
+            if retry_nav:
+                nav_retries+=1
+            change(job,"queued",result=json.dumps({"waitingFor":err,"diagnostic":res.get("diagnostic")}))
             time.sleep(4)
             while (next_state:=claim(job))=="queued":
                 time.sleep(.35)
@@ -255,6 +269,7 @@ def process(job,status):
     shared=bool(tab and tab.get("spaceId") is not None)
     if shared and status=="sending":
         time.sleep(3)
+    transient_wait_errors=0
     while True:
         if shared:
             if has_pending_send():
@@ -272,9 +287,15 @@ def process(job,status):
             change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"diagnostic":res.get("diagnostic")}))
             time.sleep(5)
             continue
+        if shared and state=="failed" and is_transient_wait_error(res.get("error")) and transient_wait_errors<5:
+            transient_wait_errors+=1
+            change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"retry":transient_wait_errors,"diagnostic":res.get("diagnostic")}))
+            time.sleep(min(8,2*transient_wait_errors))
+            continue
         if state not in ("pending","generating"):
             change(job,"paused",result=json.dumps(res))
             return
+        transient_wait_errors=0
         time.sleep(8 if shared and other_generating(job) else 2)
 
 def kick():

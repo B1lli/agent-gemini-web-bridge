@@ -99,25 +99,82 @@ async function acquire(){
 const editor = '.ql-editor[role=textbox]'
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms))
 const out = obj => console.log("RESULT "+JSON.stringify({...obj,tab:handle}))
-const normalize = s=>s.replaceAll("\r\n","\n").replaceAll("\r","\n").replaceAll("\u00a0"," ").trim()
+const cleanLine = s=>s.replaceAll("\r\n","\n").replaceAll("\r","\n").replaceAll("\u00a0"," ")
+const normalize = s=>cleanLine(s).trim()
+function matchesMessage(rendered,lines,expected){
+  if(normalize(rendered)===normalize(expected)) return true
+  if(!Array.isArray(lines) || !lines.some(l=>l.kind==="ul" || l.kind==="ol")) return false
+  const expAll=cleanLine(expected).split("\n")
+  let eStart=0,eEnd=expAll.length
+  while(eStart<eEnd && !expAll[eStart].trim()) eStart++
+  while(eEnd>eStart && !expAll[eEnd-1].trim()) eEnd--
+  const exp=expAll.slice(eStart,eEnd)
+  let gStart=0,gEnd=lines.length
+  while(gStart<gEnd && lines[gStart].kind==="p" && !cleanLine(lines[gStart].text).trim()) gStart++
+  while(gEnd>gStart && lines[gEnd-1].kind==="p" && !cleanLine(lines[gEnd-1].text).trim()) gEnd--
+  const got=lines.slice(gStart,gEnd)
+  if(got.length!==exp.length) return false
+  for(let i=0;i<exp.length;i++){
+    const g=got[i],gt=cleanLine(g.text),e=exp[i]
+    if(g.kind==="p"){
+      const lhs=(i===0 && i===exp.length-1)?gt.trim():i===0?gt.trimStart():i===exp.length-1?gt.trimEnd():gt
+      const rhs=(i===0 && i===exp.length-1)?e.trim():i===0?e.trimStart():i===exp.length-1?e.trimEnd():e
+      if(lhs!==rhs) return false
+    }else if(g.kind==="ul" || g.kind==="ol"){
+      const m=e.match(g.kind==="ul"?/^[ \t]*[-*•] (.*)$/:/^[ \t]*\d+\. (.*)$/)
+      if(!m) return false
+      const want=i===exp.length-1?m[1].trimEnd():m[1]
+      const have=i===exp.length-1?gt.trimEnd():gt
+      if(have!==want && have.trimStart()!==want.trimStart()) return false
+    }else return false
+  }
+  return true
+}
 const managedActive = new Set(args.activeChats||[])
 const canLeave = s=>!s.draft.trim() && (["completed","ready"].includes(s.status) || (!!s.id && managedActive.has(s.id)))
 async function state(id) {
   const s = await p.evaluate(({accountMatch})=>{
     const get = sel=>document.querySelector(sel)
     const isVisible = el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+    const extractLines = (root,isQuery=false)=>{
+      if(!root) return []
+      const lines=[]
+      const walk=(el,listKind=null)=>{
+        for(const ch of el.children){
+          const tag=ch.tagName
+          if(isQuery && tag==="H5" && ch.classList.contains("cdk-visually-hidden")) continue
+          if(tag==="UL" || tag==="OL") walk(ch,tag.toLowerCase())
+          else if(tag==="LI"){
+            const sub=[...ch.children].filter(c=>c.tagName==="UL" || c.tagName==="OL")
+            if(sub.length){
+              const clone=ch.cloneNode(true)
+              for(const s of clone.querySelectorAll("ul,ol")) s.remove()
+              lines.push({kind:listKind||"ul",text:clone.textContent})
+              for(const s of sub) walk(s,s.tagName.toLowerCase())
+            }else lines.push({kind:listKind||"ul",text:ch.textContent})
+          }else lines.push({kind:"p",text:ch.textContent})
+        }
+      }
+      walk(root)
+      return lines
+    }
+    const renderLines = lines=>lines.map(l=>l.kind==="ul"?"- "+l.text:l.kind==="ol"?"1. "+l.text:l.text).join("\n")
     const account=get('a[gem-open-account-menu]')?.innerText || ""
     const turns=[...document.querySelectorAll('.conversation-container')].map(el=>{
       const response=el.querySelector('model-response')
+      const qRoot=el.querySelector('user-query .query-text')
+      const promptLines=qRoot ? extractLines(qRoot,true) : [...el.querySelectorAll('user-query .query-text-line')].map(x=>x.textContent).map(text=>({kind:"p",text}))
       return {
         turn:el.id,
-        prompt:[...el.querySelectorAll('user-query .query-text-line')].map(x=>x.textContent).join("\n"),
+        prompt:renderLines(promptLines),
+        promptLines,
         answer:[...el.querySelectorAll('model-response message-content')].filter(x=>x.getClientRects().length).map(x=>x.innerText.trim()).join("\n\n"),
         done:!!response?.querySelector('button[aria-label="复制"],button[aria-label="答得好"],button[aria-label="Copy"],button[aria-label="Good response"]'),
         error:response?.querySelector('[role=alert],error-message')?.innerText || ""
       }
     })
     const box=get('.ql-editor[role=textbox]')
+    const draftLines=box ? extractLines(box) : []
     const stopBtns=[...document.querySelectorAll('button[aria-label="停止回答"],button[aria-label="停止生成"],button[aria-label="Stop response"],button[aria-label="Stop generating"]')]
     const segText=get('.gem-segmented-button-action[aria-pressed=true]')?.innerText.trim() || ""
     return {
@@ -126,7 +183,7 @@ async function state(id) {
       task:!!get('chat-window.is-remy-mode') || /^(任务|Tasks?)$/i.test(segText),
       model:get('[data-test-id=bard-mode-menu-button]')?.innerText.trim(),
       progress:get('.remy-plan-pill')?.innerText.trim(),
-      draft:box ? [...box.children].map(n=>n.textContent).join("\n") : "", focused:!!box && document.activeElement===box,
+      draft:renderLines(draftLines), draftLines, focused:!!box && document.activeElement===box,
       busy:stopBtns.some(b=>isVisible(b) && !b.disabled),
       turns
     }
@@ -156,12 +213,46 @@ async function open(id) {
     },selector),"Chat not found in sidebar")
     const before=await state(current.id)
     check(canLeave(before) && before.id===current.id && before.turns.at(-1)?.turn===current.turns.at(-1)?.turn,"Page changed")
-    await p.evaluate(sel=>document.querySelector(sel)?.scrollIntoView?.({block:"center"}),selector)
-    await p.click(selector)
+    const prev=current.turns.at(-1)?.turn||""
+    let navigated=false,lastClickErr=null
+    for(let attempt=0;attempt<3;attempt++){
+      if(attempt>0){
+        const now=await state(null)
+        if(now.id===id){navigated=true;break}
+        check(canLeave(now),"Page changed")
+        if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true)
+        check(await p.evaluate(sel=>!!document.querySelector(sel),selector),"Chat not found in sidebar")
+      }
+      try {
+        await p.waitForFunction(()=>![...document.querySelectorAll('[role=menu],.cdk-overlay-backdrop')]
+          .some(n=>n.getClientRects().length && getComputedStyle(n).pointerEvents!=="none"),undefined,{timeout:2000})
+      } catch {}
+      await p.evaluate(sel=>document.querySelector(sel)?.scrollIntoView?.({block:"center"}),selector)
+      await pause(150)
+      try {
+        await p.click(selector)
+        lastClickErr=null
+      } catch(e) {
+        if(/intercepts pointer events|timed out|not clickable/i.test(e.message)){
+          lastClickErr=e
+          if(attempt<2){await pause(600);continue}
+          throw Error(/intercepts pointer events/i.test(e.message)?"Sidebar link obstructed":"Sidebar navigation timed out")
+        }
+        throw e
+      }
+      try {
+        await p.waitForFunction(({path})=>location.pathname===path,{path},{timeout:6000})
+        navigated=true
+        break
+      } catch(e) {
+        if(!/timed out/i.test(e.message)) throw e
+      }
+    }
+    check(navigated,lastClickErr && /intercepts pointer events/i.test(lastClickErr.message)?"Sidebar link obstructed":"Sidebar navigation timed out")
     await p.waitForFunction(({path,prev,id})=>{
       const last=[...document.querySelectorAll(".conversation-container")].at(-1)
       return location.pathname===path && (id ? !!last?.id && last.id!==prev : !last && !!document.querySelector(".gem-segmented-button-action,.ql-editor[role=textbox]"))
-    },{path,prev:current.turns.at(-1)?.turn||"",id},{timeout:30000})
+    },{path,prev,id},{timeout:25000})
   }else{
     await p.goto(id?base+"/"+id:base,{waitUntil:"domcontentloaded"})
     existing=true
@@ -190,7 +281,7 @@ async function open(id) {
 function report(s,history=false) {
   const last=s.turns.at(-1)
   const result={id:s.id,url:s.url,status:s.status,mode:s.task?"task":"chat",model:s.model,progress:s.progress,turn:last?.turn,error:last?.error||undefined}
-  if(history) result.turns=s.turns
+  if(history) result.turns=s.turns.map(({promptLines,...rest})=>rest)
   if(s.status==="completed" && args.action!=="all") result.reply=last.answer
   return result
 }
@@ -311,7 +402,7 @@ async function awaitReceipt(prev){
     if([...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')].some(n=>n.getClientRects().length)) return true
     const last=[...document.querySelectorAll(".conversation-container")].at(-1)
     return location.pathname.startsWith(prefix) && !!last?.id && last.id!==prev &&
-      !!last.querySelector("user-query .query-text-line")
+      !!last.querySelector("user-query .query-text-line, user-query .query-bullet-item, user-query .query-numbered-item")
   },{prev,prefix:basePath+"/"},{timeout:45000})
   await checkDialog()
 }
@@ -359,7 +450,8 @@ async function send(s) {
   await p.snapshot()
   await approach(button,"Locate send button")
   await checkDialog()
-  check(normalize((await guard()).draft)===normalize(args.message),"Draft differs, not sent")
+  const afterPaste=await guard()
+  check(matchesMessage(afterPaste.draft,afterPaste.draftLines,args.message),"Draft differs, not sent")
   check(await p.evaluate(sel=>{
     const button=document.querySelector(sel)
     if(!button) return false
@@ -371,8 +463,9 @@ async function send(s) {
   catch(error){await checkDialog();throw error}
   await awaitReceipt(s.turns.at(-1)?.turn||"")
   const sent=await state(s.id||null)
-  check(sent.id && sent.turns.at(-1)?.turn && sent.turns.at(-1).turn!==s.turns.at(-1)?.turn && normalize(sent.turns.at(-1).prompt)===normalize(args.message),"Submission uncertain, check history before retry")
-  out({status:"sent",id:sent.id,turn:sent.turns.at(-1).turn,url:sent.url,typedMs})
+  const lastTurn=sent.turns.at(-1)
+  check(sent.id && lastTurn?.turn && lastTurn.turn!==s.turns.at(-1)?.turn && matchesMessage(lastTurn.prompt,lastTurn.promptLines,args.message),"Submission uncertain, check history before retry")
+  out({status:"sent",id:sent.id,turn:lastTurn.turn,url:sent.url,typedMs})
   return sent
 }
 async function run(){

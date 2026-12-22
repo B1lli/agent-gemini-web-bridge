@@ -27,15 +27,33 @@ if a['action']=='send':
     if key=='failed':
         out(status='failed',submitting=False)
         sys.exit()
+    if key=='navRetry':
+        cnt=Path.home()/'navRetry.cnt'
+        n=int(cnt.read_text()) if cnt.exists() else 0
+        cnt.write_text(str(n+1))
+        if n==0:
+            out(status='failed',submitting=False,error='Sidebar link obstructed')
+            sys.exit()
     log('sent')
-    out(id=cid,turn=key,status='sent')
-    out(id=cid,turn=key,status='generating')
+    tab={'spaceId':8,'label':'p1'} if key.startswith('shared') else None
+    out(id=cid,turn=key,status='sent',**({'tab':tab} if tab else {}))
+    out(id=cid,turn=key,status='generating',**({'tab':tab} if tab else {}))
 else:
     key=a['turn']
     cid=a['id']
     log('wait')
     if key=='pause' and not (Path.home()/'ok').exists():
         out(status='failed')
+        sys.exit()
+    if key=='sharedTransient':
+        cnt=Path.home()/'sharedTransient.cnt'
+        n=int(cnt.read_text()) if cnt.exists() else 0
+        cnt.write_text(str(n+1))
+        if n<2:
+            out(status='failed',error='page.waitForFunction timed out after 30000ms on page p1' if n==0 else 'Sidebar navigation timed out')
+            sys.exit()
+    if key=='sharedExhaust':
+        out(status='failed',error='Sidebar navigation timed out')
         sys.exit()
     time.sleep(5 if key.startswith("burst") else .65)
     log('done')

@@ -16,3 +16,12 @@ assert call('send','--request','blockedByConsent',text='afterConsent')['blockedB
 call('resolve','consent','--confirmed-inactive')
 assert job("blockedByConsent")['reply']=='replyafterConsent'
 print('PASS consent gate and global queue release')
+send("navRetry")
+assert job("navRetry")["reply"]=="replynavRetry"
+send("sharedTransient")
+assert job("sharedTransient")["reply"]=="replysharedTransient"
+assert sum(" begin sharedTransient " in l for l in (home/"events").read_text().splitlines())==1
+send("sharedExhaust")
+assert job("sharedExhaust",1)["status"]=="paused"
+assert sum(" begin sharedExhaust " in l for l in (home/"events").read_text().splitlines())==1
+print("PASS pre-submit sidebar retry, shared transient wait recovery, and bounded pause fallback")
