@@ -656,7 +656,9 @@ async function open(id) {
     },selector),"Chat not found in sidebar")
     const before=await state(current.id)
     check(canLeave(before) && before.id===current.id && before.turns.at(-1)?.turn===current.turns.at(-1)?.turn,"Page changed")
-    const prev=current.turns.at(-1)?.turn||""
+    // Every container of the old chat. A task has several, and the last one is not the turn id:
+    // compared with that alone, the old content under the new address passed for the new chat.
+    const prev=current.turns.flatMap(t=>t.containerIds||[t.turn])
     let navigated=false,lastClickErr=null
     for(let attempt=0;attempt<3;attempt++){
       if(attempt>0){
@@ -695,7 +697,7 @@ async function open(id) {
     try {
       await p.waitForFunction(({path,prev,id})=>{
         const last=[...document.querySelectorAll(".conversation-container")].at(-1)
-        return location.pathname===path && (id ? !!last?.id && last.id!==prev : !last && !!document.querySelector(".gem-segmented-button-action"))
+        return location.pathname===path && (id ? !!last?.id && ![...document.querySelectorAll(".conversation-container")].some(c=>prev.includes(c.id)) : !last && !!document.querySelector(".gem-segmented-button-action"))
       },{path,prev,id},{timeout:25000})
     } catch(e) {
       if(!submitting && (isHungError(e) || /timed out/i.test(e.message))){

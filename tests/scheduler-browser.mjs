@@ -242,3 +242,27 @@ d=await dom(first); assert.deepEqual([d.status,d.awaitingFinal],["generating",tr
 const blank=()=>({raw:[turnBox("t",true,[el("p",{},opening)],row(false)),turnBox("u",false,[])]})
 d=await dom(...Array(4).fill(first),blank); assert.deepEqual([d.status,d.awaitingFinal],["generating",true],"blank final answer: idle clock starts")
 console.log("PASS chat that fills in late is read as it is, and silence always starts the idle clock")
+
+// The address changes first, the old containers stay a moment longer. They must not pass for the new chat.
+async function switchChat(){
+  let id="old",stale=0,out
+  const box=(id,prompt,answer)=>({turn:id,prompt,answer,done:true})
+  const shown=()=>id==="old"||stale>0?[box("o1","p","opening"),box("o2","","OLD FINAL")]:[box("n1","q","opening"),box("n2","","NEW FINAL")]
+  const page={url:()=>base+"/"+id,snapshot(){},waitForSelector(){},goto(){},click(){id="want";stale=3},
+    waitForFunction(cb,arg){
+      if(!cb.toString().includes("prev")) return
+      for(let i=0;i<9;i++){
+        if(Function("document","location","return ("+cb.toString()+")")({querySelectorAll:()=>shown().map(x=>({id:x.turn})),querySelector:()=>null},{pathname:"/u/1/app/"+id})(arg)) return
+        stale--
+      }
+      throw Error("page.waitForFunction timed out")
+    },
+    evaluate(cb){const c=cb.toString();if(c.includes("reCAPTCHA"))return false
+      return c.includes("const account")?{url:base+"/"+id,verified:true,task:true,model:"Neon",draft:"",turns:shown()}:c.includes("querySelector")}}
+  await new Fn('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)(()=>[profile],()=>assert.fail(),
+    {action:"status",id:"want",wait:0,activeChats:["old"]},{log:r=>{if(r.startsWith("RESULT"))out=JSON.parse(r.slice(7))}},
+    ()=>[{id:81,name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}],()=>assert.fail(),()=>({tabs:()=>[{label:"p1",url:base+"/old",page}]}),cb=>cb())
+  return out
+}
+d=await switchChat(); assert.deepEqual([d.status,d.reply,d.turn],["completed","NEW FINAL","n1"])
+console.log("PASS content of the previous chat is never read as the new one")
