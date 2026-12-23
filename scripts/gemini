@@ -1,21 +1,54 @@
 #!/usr/bin/env python3
-"""Per-user Gemini Web queue over ego-browser. A detached worker owns each pending job."""
-import argparse, fcntl, hashlib, json, os, sqlite3, subprocess, sys, time, uuid
+"""Per-user Gemini queue. A detached worker owns each pending job."""
+import argparse, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys, time, uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT=Path.home()/".local/state/gemini-ego"
+SCRIPT=Path(__file__).resolve()
+EGO=["ego-browser","nodejs"]
+os.umask(0o077)
+
+# ---- Scheduler policy (see README "调度数学模型") ----
+PLATFORM_CAP=15             # Gemini rejects new cloud tasks at 15 running.
+HARD_CAP=PLATFORM_CAP-1     # No caller or stored setting can exceed this.
+WINDOW_BETA=.9              # Decrease once per congestion epoch. .9 beat .7 and .8 in tests/simulate.py worlds.
+COOLDOWN_BASE=60            # Seconds without new sends after a decrease; doubles per epoch.
+COOLDOWN_MAX=600
+CONGESTION_TTL=1800         # Longest observed task is 1761 s: older evidence is void.
+THROTTLE_RETRIES=5          # Requeues per job after a definite platform rejection.
+PRIORITY_CLAMP=20
+AGE_SECONDS=60              # One priority point is worth this much queueing time.
+SHARE_SECONDS=120           # One occupied slot costs a project this much (about p50 service time).
+FAIR_GRACE=60               # Below this head-of-line wait there is no contention to arbitrate.
+POLL_GAP=45                 # While sends are pending, still observe one running job this often.
+POLL_AGE_SHARE=.05         # A task that ran for t is looked at again after t/20 at the earliest.
+OCCUPIED=("sending","generating","paused","uncertain")
+TASK_LIMIT_ERROR="Gemini concurrent task limit reached"
+
+def shrink_window(window,running):
+    """Decrease from real usage (RFC 5681 flight size), but never by more than half."""
+    return max(1.0,float(int(min(window*WINDOW_BETA,max(running,window/2)))))
+
+def cooldown_seconds(streak):
+    return min(COOLDOWN_MAX,COOLDOWN_BASE*2**(max(1,streak)-1))
+
+def job_score(created,priority,held,contended):
+    """Lower runs first. Every term is bounded, so no job can be bypassed forever."""
+    prio=max(-PRIORITY_CLAMP,min(PRIORITY_CLAMP,priority or 0))
+    return created-AGE_SECONDS*prio+(SHARE_SECONDS*held if contended else 0)
+
+def choose(rows,held,now):
+    """rows: runnable queued jobs (job,project,priority,created,seq). held: slots per project."""
+    if not rows:
+        return None
+    contended=now-min(r["created"] for r in rows)>=FAIR_GRACE
+    return min(rows,key=lambda r:(job_score(r["created"],r["priority"],held.get(r["project"],0),contended),r["seq"]))
+
 CONFIG_FILES=[
     Path.home()/".config/agent-gemini-web-bridge/config.json",
     Path.home()/".config/gemini-ego/config.json",
 ]
-SCRIPT=Path(__file__).resolve()
-ACTIVE=("sending","generating","uncertain","paused")
-EGO=["ego-browser","nodejs"]
-os.umask(0o077)
-
-def emit(value):
-    print(json.dumps(value,ensure_ascii=False),flush=True)
 
 def load_config():
     cfg={
@@ -52,13 +85,230 @@ def load_config():
         cfg["requireTaskMode"]=os.environ["GEMINI_EGO_TASK_MODE"].strip().lower() not in ("0","false","no","off")
     return cfg
 
-def browser(action, cid="", wait=0, turn=None, message=None, space=None, receipt=None, reuse=False, tab=None):
+def render(source):
+    """Fill the configuration into browser.js."""
+    cfg=load_config()
+    base=str(cfg["baseUrl"]).rstrip("/")
+    path=base.split("://",1)[-1].partition("/")[2]
+    match=cfg["accountMatch"] if isinstance(cfg["accountMatch"],list) else [cfg["accountMatch"]] if cfg["accountMatch"] else []
+    text=lambda v:json.dumps(str(v or ""))[1:-1]
+    for name,value in (("__BASE_URL__",text(base)),("__BASE_PATH_RE__",re.escape("/"+path).replace("/","\\/")),("__BASE_PATH__",text("/"+path)),
+                       ("__PROFILE_ID__",text(cfg["profileId"])),("__PROFILE_NAME__",text(cfg["profileName"])),
+                       ("__ACCOUNT_MATCH__",json.dumps(match)),("__MODEL__",text(cfg["model"])),("__TASK_MODE__",json.dumps(bool(cfg["requireTaskMode"])))):
+        source=source.replace(name,value)
+    return source
+
+
+def emit(value):
+    print(json.dumps(value,ensure_ascii=False),flush=True)
+
+def rate_snapshot():
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return {}
+    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        now=time.time()
+        s1m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-60,)).fetchone()[0]
+        s10m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-600,)).fetchone()[0]
+        s60m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-3600,)).fetchone()[0]
+        counts=dict(conn.execute("SELECT status,count(*) FROM jobs WHERE status IN ('queued','sending','generating','paused','uncertain','verification','consent') GROUP BY status"))
+        return dict(sends1m=s1m,sends10m=s10m,sends60m=s60m,activeGenerating=counts.get("generating",0),queuedCount=counts.get("queued",0))
+    finally:
+        conn.close()
+
+def log_event(event,**fields):
+    try:
+        ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+        path=ROOT/"events.jsonl"
+        if path.exists() and path.stat().st_size>10*1024*1024:
+            path.replace(ROOT/"events.jsonl.1")
+        now=time.time()
+        row={"ts":round(now,3),"iso":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(now)),"source":"cli","event":event}
+        row.update({k:v for k,v in fields.items() if v is not None})
+        with path.open("a",encoding="utf-8") as f:
+            f.write(json.dumps(row,ensure_ascii=False)+"\n")
+    except Exception:
+        pass
+
+MAX_ATTACH_BYTES=20*1024*1024
+MAX_ATTACH_TOTAL_BYTES=30*1024*1024
+MAX_ATTACH_COUNT=5
+ALLOWED_ATTACH_EXTS=(".zip",".gz",".json",".jsonl",".md",".txt",".csv",".tsv",".pdf",".doc",".docx",".xls",".xlsx",".pptx",".html",".rtf",".yaml",".yml",".xml",".py",".js",".ts",".png",".jpg",".jpeg",".webp")
+FORBIDDEN_ATTACH_SEGMENTS=("holdout",".parse_cache",".env")
+
+def validate_download_dir(raw):
+    if not raw or not str(raw).strip():
+        raise SystemExit("Empty download directory")
+    raw_p=Path(raw).expanduser()
+    res=raw_p.resolve(strict=False)
+    for cand in (raw_p,res):
+        if any(seg.lower() in FORBIDDEN_ATTACH_SEGMENTS or seg.lower().startswith(".env.") for seg in cand.parts):
+            raise SystemExit(f"Forbidden download path: {raw}")
+    if res.exists() and not res.is_dir():
+        raise SystemExit(f"Download path is not a directory: {raw}")
+    res.mkdir(parents=True,exist_ok=True)
+    return str(res)
+
+def spool_dir(job):
+    # Use a SHA-256 hex digest of job id (never raw user string) so case-insensitive
+    # filesystems and path separators can never collide or escape ROOT/attachments.
+    return ROOT/"attachments"/hashlib.sha256(job.encode("utf-8")).hexdigest()[:32]
+
+def cleanup_spool(job,att_objs=None):
+    try:
+        if att_objs:
+            for item in att_objs:
+                p=Path(item.get("path",""))
+                if p.parent.parent==ROOT/"attachments" and (p.is_file() or p.is_symlink()):
+                    p.unlink()
+                if p.parent.parent==ROOT/"attachments" and p.parent.exists() and not any(p.parent.iterdir()):
+                    p.parent.rmdir()
+            return
+        d=spool_dir(job)
+        if not d.exists():
+            return
+        for f in d.iterdir():
+            if f.is_file() or f.is_symlink():
+                f.unlink()
+        d.rmdir()
+    except OSError:
+        pass
+
+def validate_attachments(paths):
+    if not paths:
+        return []
+    if len(paths)>MAX_ATTACH_COUNT:
+        raise SystemExit(f"Too many attachments (max {MAX_ATTACH_COUNT})")
+    items=[]
+    total=0
+    for raw in paths:
+        raw_p=Path(raw).expanduser()
+        res=raw_p.resolve(strict=False)
+        for cand in (raw_p,res):
+            if any(seg.lower() in FORBIDDEN_ATTACH_SEGMENTS or seg.lower().startswith(".env.") for seg in cand.parts):
+                raise SystemExit(f"Forbidden attachment path: {raw}")
+        if not res.exists() or not res.is_file():
+            raise SystemExit(f"Attachment not found: {raw}")
+        if res.suffix.lower() not in ALLOWED_ATTACH_EXTS:
+            raise SystemExit(f"Unsupported attachment type: {res.suffix}")
+        size=res.stat().st_size
+        if size<=0 or size>MAX_ATTACH_BYTES:
+            raise SystemExit(f"Invalid attachment size ({size} bytes): {raw}")
+        total+=size
+        if total>MAX_ATTACH_TOTAL_BYTES:
+            raise SystemExit(f"Total attachment size exceeds {MAX_ATTACH_TOTAL_BYTES} bytes")
+        data=res.read_bytes()
+        if len(data)<=0 or len(data)>MAX_ATTACH_BYTES:
+            raise SystemExit(f"Invalid attachment size ({len(data)} bytes): {raw}")
+        digest=hashlib.sha256(data).hexdigest()
+        items.append({"path":str(res),"name":res.name,"bytes":len(data),"sha256":digest})
+    return items
+
+def spool_attachments(job,items):
+    if not items:
+        return []
+    d=spool_dir(job)
+    d.mkdir(mode=0o700,parents=True,exist_ok=True)
+    spooled=[]
+    try:
+        for idx,item in enumerate(items):
+            src=Path(item["path"])
+            data=src.read_bytes()
+            if hashlib.sha256(data).hexdigest()!=item["sha256"]:
+                raise SystemExit(f"Attachment changed during enqueue: {item['name']}")
+            ext=Path(item["name"]).suffix.lower()
+            stem="".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in Path(item["name"]).stem)[:80] or f"file_{idx}"
+            dst=d/f"{idx:02d}-{stem}{ext}"
+            dst.write_bytes(data)
+            os.chmod(dst,0o600)
+            spooled.append({"path":str(dst),"name":item["name"],"bytes":len(data),"sha256":item["sha256"]})
+    except BaseException:
+        cleanup_spool(job,spooled)
+        cleanup_spool(job)
+        raise
+    return spooled
+
+def verify_spooled_attachments(items):
+    total=0
+    for item in items:
+        p=Path(item["path"])
+        if not p.exists() or not p.is_file():
+            raise ValueError(f"Spooled attachment missing: {item.get('name')}")
+        data=p.read_bytes()
+        total+=len(data)
+        if len(data)<=0 or len(data)>MAX_ATTACH_BYTES or total>MAX_ATTACH_TOTAL_BYTES:
+            raise ValueError(f"Spooled attachment size invalid: {item.get('name')}")
+        if hashlib.sha256(data).hexdigest()!=item.get("sha256"):
+            raise ValueError(f"Spooled attachment hash mismatch: {item.get('name')}")
+
+def strip_attach_paths(raw):
+    if not raw:
+        return None
+    items=json.loads(raw) if isinstance(raw,str) else raw
+    clean=[{k:x[k] for k in ("name","bytes","sha256") if k in x} for x in (items or [])]
+    return json.dumps(clean,ensure_ascii=False) if clean else None
+
+def browser(action, cid="", wait=0, turn=None, message=None, space=None, receipt=None, reuse=False, tab=None, job=None, project=None, attachments=None, download_dir=None, download_name=None):
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     if reuse:
-        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab)
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name)
     with (ROOT/"page.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab)
+        recover_space()
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name)
+
+def release_later(space):
+    """Give the page of an unclear send back once the look at it must be over."""
+    mark=ROOT/f"release-space-{space}"
+    mark.touch()
+    due=time.time()+UNCLEAR_HOLD
+    os.utime(mark,(due,due))
+
+def release_space(space,action):
+    script=f"""const id={space};const s=(await listTaskSpaces()).find(x=>x.id===id && x.profileId==={json.dumps(load_config()["profileId"])});
+        if(s?.ownership==="agent"){{const t=await useTaskSpace(id);await t.finish({{keep:"all"}})}}"""
+    try:
+        done=subprocess.run(EGO,input=script,text=True,capture_output=True,timeout=60)
+    except subprocess.TimeoutExpired:
+        return False
+    log_event("space_recovered" if not done.returncode else "space_recovery_failed",spaceId=space,action=action)
+    return not done.returncode
+
+def recover_space():
+    """Caller holds page.lock, so a leftover record means that its process died or could
+    not give the shared page back. Without this one crash stops the whole queue: nobody can
+    claim a space that still belongs to an agent. A send is left alone for inspection."""
+    for mark in ROOT.glob("release-space-*"):       # Page of an unclear send. The file time is when to act.
+        space=mark.name.rsplit("-",1)[1]
+        try:
+            age=time.time()-mark.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if 0>age>-3600:
+            continue
+        # An old mark says nothing about who holds the space now.
+        if not space.isdigit() or abs(age)>3600 or release_space(int(space),"resolved"):
+            mark.unlink(missing_ok=True)
+    path=ROOT/"held-space"
+    try:
+        held=json.loads(path.read_text())
+    except FileNotFoundError:
+        return
+    except ValueError:
+        path.unlink(missing_ok=True)
+        return
+    if held.get("action")!="send" and isinstance(held.get("space"),int):
+        # Its script may outlive a killed CLI. Do not hand the page over while it still runs.
+        if held.get("pid") and time.time()-held.get("at",0)<900:
+            ps=subprocess.run(["ps","-o","command=","-p",str(held["pid"])],text=True,capture_output=True)
+            if "ego-browser" in ps.stdout:
+                return
+        if not release_space(held["space"],held.get("action")):
+            return
+    elif isinstance(held.get("space"),int):
+        release_later(held["space"])
+    path.unlink(missing_ok=True)
 
 def recent_spaces():
     path=ROOT/"jobs.sqlite3"
@@ -71,33 +321,52 @@ def recent_spaces():
         conn.close()
 
 def active_chats():
+    """Chats that this queue opened. The shared page may leave them at any time: cloud tasks go on.
+    Not only running ones, or a chat that is closed here but busy there would block the page."""
     path=ROOT/"jobs.sqlite3"
     if not path.exists():
         return []
     conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
     try:
-        return [r[0] for r in conn.execute("SELECT DISTINCT cid FROM jobs WHERE status='generating' AND cid!=''")]
+        return [r[0] for r in conn.execute("SELECT cid FROM jobs WHERE sent IS NOT NULL AND cid!='' GROUP BY cid ORDER BY max(seq) DESC LIMIT 2000")]
     finally:
         conn.close()
 
-def operate(action,cid,wait,turn,message,space,receipt,reuse,tab):
+def operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job=None,project=None,attachments=None,download_dir=None,download_name=None):
     name=space or uuid.uuid4().hex[:16]
     cache=ROOT/"last-space"
     preferred=int(cache.read_text()) if cache.exists() and cache.read_text().isdigit() else None
-    payload=dict(config=load_config(),knownSpaces=recent_spaces(),activeChats=active_chats(),preferred=preferred,action=action,id=cid,wait=wait,turn=turn,message=message,space=name,reuse=reuse,tab=tab)
-    code="const args="+json.dumps(payload)+";\n"+SCRIPT.with_name("browser.js").read_text()
+    payload=dict(knownSpaces=recent_spaces(),activeChats=active_chats(),preferred=preferred,action=action,id=cid,wait=wait,turn=turn,message=message,space=name,reuse=reuse,tab=tab,job=job,project=project)
+    if attachments:
+        payload["attachments"]=[x["path"] if isinstance(x,dict) else x for x in attachments]
+    if download_dir:
+        payload["downloadDir"]=download_dir
+    if download_name:
+        payload["downloadName"]=download_name
+    source=render(SCRIPT.with_name("browser.js").read_text())
     proc=subprocess.Popen(EGO,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT,text=True)
-    proc.stdin.write(code)
+    payload["clientPid"]=proc.pid
+    proc.stdin.write("const args="+json.dumps(payload)+";\n"+source)
     proc.stdin.close()
     result=None
+    held=ROOT/"held-space"
+    receipted=False
+    space_id=None
     for line in proc.stdout:
+        if line.startswith("CLAIMED ") and not reuse:
+            space_id=json.loads(line[8:])
         if line.startswith("RESULT "):
             result=json.loads(line[7:])
             if receipt and result.get("status")=="sent":
                 receipt(result)
+                receipted=True
+                if space_id is not None:     # Nothing unclear is left to inspect on this page.
+                    held.write_text(json.dumps(dict(space=space_id,action="sent",pid=proc.pid,at=time.time())))
     rc=proc.wait()
     if rc or not result:
+        if not reuse:
+            recover_space()
         return dict(status="failed",space=name,error="Browser interrupted. Inspect task space before retry.")
     actual=(result.get("tab") or {}).get("spaceId",name)
     if isinstance(actual,int) and result.get("status")!="failed":
@@ -106,12 +375,16 @@ def operate(action,cid,wait,turn,message,space,receipt,reuse,tab):
         tmp.replace(cache)
     if result.get("status")=="failed":
         result["space"]=actual
-        if not result.get("tab") or result.get("submitting") or result.get("error") in ("Google verification required","Gemini task consent required"):
+        if not result.get("tab") or (result.get("submitting") and not receipted) or result.get("error") in ("Google verification required","Gemini task consent required"):
+            if space_id is not None:    # Never drop the record of a page somebody else still holds.
+                held.unlink(missing_ok=True)
             return result
     finish=f'const t=await useTaskSpace({json.dumps(actual)});await t.finish({{keep:"all"}})'
     cleanup=subprocess.run(EGO,input=finish,text=True,capture_output=True)
     if cleanup.returncode:
         result["cleanupSpace"]=actual
+    elif space_id is not None:
+        held.unlink(missing_ok=True)
     return result
 
 def init():
@@ -128,6 +401,27 @@ def init():
       created REAL, updated REAL, space TEXT);
     CREATE INDEX IF NOT EXISTS by_status ON jobs(status,cid,seq);
     """)
+    cols={r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+    if "attachments" not in cols:
+        try:
+            db.execute("ALTER TABLE jobs ADD COLUMN attachments TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+    if "download_dir" not in cols:
+        try:
+            db.execute("ALTER TABLE jobs ADD COLUMN download_dir TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+    # Nullable additions only: workers and CLIs from before this version ignore them.
+    for name,kind in (("origin_cid","TEXT"),("sent_at","REAL"),("polled_at","REAL"),("not_before","REAL"),("throttled","INTEGER")):
+        if name not in cols:
+            try:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
 @contextmanager
 def tx():
@@ -145,8 +439,66 @@ def get(job):
         raise SystemExit("Unknown job")
     return row
 
+def setting(key,default=None):
+    row=db.execute("SELECT v FROM settings WHERE k=?",(key,)).fetchone()
+    return default if row is None else row[0]
+
+def put(key,value):
+    if value is None:
+        db.execute("DELETE FROM settings WHERE k=?",(key,))
+    else:
+        db.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(key,value))
+
 def limit():
-    return db.execute("SELECT v FROM settings WHERE k='limit'").fetchone()[0]
+    # Clamp on read too: a value stored by an older version must not lift the cap.
+    return max(1,min(HARD_CAP,int(setting("limit",9))))
+
+def window(now=None):
+    """Adaptive slot count. Absent or expired congestion evidence means the full limit."""
+    now=time.time() if now is None else now
+    cap=limit()
+    size=setting("aimd_window")
+    age=now-setting("aimd_cut_at",0)
+    if size is None or not 0<=age<CONGESTION_TTL:
+        return float(cap)
+    return max(1.0,min(float(cap),float(size)))
+
+def cooldown_left(now=None):
+    now=time.time() if now is None else now
+    left=setting("aimd_cooldown_until",0)-now
+    # A value further away than any legal cooldown means the clock moved back.
+    return left if 0<left<=COOLDOWN_MAX else 0
+
+def scheduler_state():
+    now=time.time()
+    return dict(hardCap=HARD_CAP,effectiveLimit=int(window(now)),cooldownSec=round(cooldown_left(now),1))
+
+def on_task_limit(sent_at,now,running):
+    """Record one platform rejection. Caller holds a transaction. Returns True on a decrease."""
+    if sent_at is not None and sent_at<=setting("aimd_cut_at",0)<=now:
+        return False    # Sent before the last decrease: same congestion epoch.
+    fresh=0<=now-setting("aimd_cut_at",0)<CONGESTION_TTL
+    streak=(int(setting("aimd_streak",0)) if fresh else 0)+1
+    put("aimd_window",shrink_window(window(now),running))
+    put("aimd_streak",streak)
+    put("aimd_cut_at",now)
+    put("aimd_cooldown_until",now+cooldown_seconds(streak))
+    return True
+
+def on_task_accepted(sent_at,now,running):
+    """A task sent after the last decrease really ran: add one slot per window of these."""
+    cut=setting("aimd_cut_at",0)
+    if setting("aimd_window") is None or sent_at is None or sent_at<=cut:
+        return
+    put("aimd_streak",0)
+    size=window(now)
+    if running+1>=size/2:       # Unused window proves nothing (RFC 7661).
+        size+=1/size
+    if size>=limit():
+        for key in ("aimd_window","aimd_cooldown_until","aimd_streak"):
+            put(key,None)
+    else:
+        put("aimd_window",size)
 
 def change(job,status,**fields):
     fields.update(status=status,updated=time.time())
@@ -156,6 +508,8 @@ def change(job,status,**fields):
 def view(row,details=False):
     obj={k:row[k] for k in ("job","project","priority","status","turn","created","updated")}
     obj["id"]=row["cid"]
+    if row["attachments"]:
+        obj["attachments"]=json.loads(strip_attach_paths(row["attachments"]) or "[]")
     if details:
         obj.update(json.loads(row["result"] or row["sent"] or "{}"))
         obj["status"]=row["status"]
@@ -163,87 +517,263 @@ def view(row,details=False):
             obj["space"]=obj.get("space",row["space"])
     return obj
 
+def unclear(now):
+    """(blocking job or None, slots). A person need not act: nothing is sent twice either way."""
+    rows=db.execute("SELECT job,status,updated,result FROM jobs WHERE status='uncertain' AND updated>?",(now-UNCLEAR_SLOT,)).fetchall()
+    fresh=[r for r in rows if now-r["updated"]<UNCLEAR_HOLD and not json.loads(r["result"] or "{}").get("released")]
+    return (fresh[0] if fresh else None),len(rows)
+
+def send_blocked(now):
+    """True while no new send may start. One rule for claiming and for polling."""
+    counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+    blocker,counts["uncertain"]=unclear(now)
+    return bool(counts.get("sending") or blocker or counts.get("verification") or counts.get("consent")
+                or sum(counts.get(s,0) for s in OCCUPIED)>=int(window(now)) or cooldown_left(now))
+
+def next_job(now):
+    # A priority boost never overtakes an earlier turn in the same chat.
+    rows=db.execute("""SELECT j.job,j.project,j.priority,j.created,j.seq,j.result FROM jobs j WHERE j.status='queued'
+      AND j.cid NOT LIKE 'pending-%' AND (j.not_before IS NULL OR j.not_before<=? OR j.not_before>?)
+      AND (j.cid='' OR NOT EXISTS(SELECT 1 FROM jobs b WHERE b.cid=j.cid AND
+        (b.status IN ('sending','generating','paused','uncertain') OR
+         (b.status='queued' AND b.seq<j.seq))))""",(now,now+COOLDOWN_MAX)).fetchall()
+    held=dict(db.execute("""SELECT project,count(*) FROM jobs
+      WHERE status IN ('sending','generating','paused') OR status='uncertain' AND updated>? GROUP BY project""",(now-UNCLEAR_SLOT,)))
+    return choose(rows,held,now)
+
 def claim(job):
     with tx():
         row=get(job)
         if row["status"]!="queued":
             return row["status"]
-        counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
-        if counts.get("sending") or counts.get("uncertain") or counts.get("verification") or counts.get("consent") or sum(counts.get(s,0) for s in ACTIVE)>=limit():
+        now=time.time()
+        if send_blocked(now):
             return "queued"
-        # A priority boost never overtakes an earlier turn in the same chat.
-        first=db.execute("""SELECT j.job FROM jobs j WHERE j.status='queued'
-          AND (j.cid='' OR NOT EXISTS(SELECT 1 FROM jobs b WHERE b.cid=j.cid AND
-            (b.status IN ('sending','generating','paused','uncertain') OR
-             (b.status='queued' AND b.seq<j.seq))))
-          ORDER BY j.priority DESC,j.seq LIMIT 1""").fetchone()
-        if not first or first[0]!=job:
+        first=next_job(now)
+        if not first or first["job"]!=job:
             return "queued"
         change(job,"sending",result=None)
         return "sending"
 
-def worker(job):
-    row=get(job)
-    with (ROOT/("worker-"+str(row["seq"]))).open("a") as lock:
+@contextmanager
+def worker_lock(seq):
+    """Exclusive worker lock, yields False when another worker holds it. The file is
+    removed while still locked. An opener that raced the removal holds an orphaned
+    inode, detects that, and starts over, so two holders can never coexist."""
+    path=ROOT/("worker-"+str(seq))
+    while True:
+        lock=path.open("a")
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
+            lock.close()
+            yield False
+            return
+        try:
+            if os.path.samestat(os.fstat(lock.fileno()),path.stat()):
+                break
+        except FileNotFoundError:
+            pass
+        lock.close()
+    try:
+        yield True
+    finally:
+        path.unlink(missing_ok=True)
+        lock.close()
+
+def worker_running(seq):
+    """Probe without creating a file."""
+    try:
+        with (ROOT/("worker-"+str(seq))).open("r+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+def worker(job):
+    row=get(job)
+    with worker_lock(row["seq"]) as owned:
+        if not owned:
             return
         row=get(job)
         if row["status"]=="sending":
             # The original worker disappeared without a durable acknowledgement.
-            change(job,"uncertain",message=None)
+            finish(job,"uncertain")
             return
-        while (status:=claim(job))=="queued":
-            time.sleep(.35)
-        if status not in ("sending","generating"):
+        while True:
+            while (status:=claim(job))=="queued":
+                time.sleep(.35)
+            if status not in ("sending","generating"):
+                return
+            try:
+                process(job,status)
+            except Exception as exc:
+                row=get(job)
+                if row["sent"]:
+                    change(job,"paused",result=json.dumps(dict(error=str(exc))))
+                else:
+                    finish(job,"uncertain",result=json.dumps(dict(error=str(exc))))
+                return
+            if get(job)["status"]!="queued":
+                return
+
+def finish(job,status,**fields):
+    """Leave the queue: drop the private message text and the spooled attachments."""
+    raw=get(job)["attachments"]
+    if raw:
+        cleanup_spool(job,[x for x in json.loads(raw) if x.get("path")] or None)
+    change(job,status,message=None,attachments=strip_attach_paths(raw),**fields)
+    if status in ("failed","cancelled","closed"):
+        # Follow-ups to a chat that this job was to open again can no longer be sent.
+        for row in db.execute("SELECT job FROM jobs WHERE status='queued' AND cid=?",("pending-"+str(get(job)["seq"]),)).fetchall():
+            finish(row["job"],"failed",result=json.dumps(dict(error="Earlier turn was never accepted",after=job)))
+
+def throttled(job,res):
+    """The platform definitely refused this task, so it never ran: shrink, then requeue it."""
+    now=time.time()
+    with tx():
+        row=get(job)
+        # A concurrent resolve wins. "sending" is a refusal before any receipt.
+        if row["status"] not in ("sending","generating"):
             return
-        try:
-            process(job,status)
-        except Exception as exc:
-            row=get(job)
-            change(job,"paused" if row["sent"] else "uncertain",
-                   message=None,result=json.dumps(dict(error=str(exc))))
+        running=db.execute("SELECT count(*) FROM jobs WHERE status='generating' AND job!=?",(job,)).fetchone()[0]
+        cut=on_task_limit(row["sent_at"] if row["sent"] else None,now,running)
+        tries=(row["throttled"] or 0)+1
+        info=dict(error=TASK_LIMIT_ERROR,rateLimited=True,attempts=tries)
+        if row["message"] is None or tries>THROTTLE_RETRIES:
+            state="failed"
+            detail=dict(res,**info)
+            detail.pop("reply",None)
+            finish(job,state,throttled=tries,result=json.dumps(detail))
+        else:
+            state="queued"
+            cid=row["origin_cid"] if row["sent"] else row["cid"]
+            if row["sent"] and not cid:
+                # Queued follow-ups wait for the new chat instead of using the refused one.
+                db.execute("UPDATE jobs SET cid=? WHERE status='queued' AND cid=?",("pending-"+str(row["seq"]),row["cid"]))
+            change(job,state,cid=cid or "",turn=None,sent=None,sent_at=None,polled_at=None,throttled=tries,
+                   not_before=now+cooldown_seconds(tries),result=json.dumps(dict(waitingFor=TASK_LIMIT_ERROR,attempts=tries)))
+    log_event("risk_signal",signal="task_limit",status=state,job=job,project=row["project"],cid=row["cid"],attempts=tries,
+              decreased=cut,running=running,**scheduler_state(),**rate_snapshot())
 
 def has_pending_send():
-    counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
-    if counts.get("sending"):
+    if db.execute("SELECT 1 FROM jobs WHERE status='sending' LIMIT 1").fetchone():
         return True
-    if counts.get("uncertain") or counts.get("verification") or counts.get("consent") or sum(counts.get(s,0) for s in ACTIVE)>=limit():
+    now=time.time()
+    if send_blocked(now):
         return False
-    return bool(db.execute("""SELECT 1 FROM jobs j WHERE j.status='queued'
-      AND (j.cid='' OR NOT EXISTS(SELECT 1 FROM jobs b WHERE b.cid=j.cid AND
-        (b.status IN ('sending','generating','paused','uncertain') OR
-         (b.status='queued' AND b.seq<j.seq)))) LIMIT 1""").fetchone())
+    nxt=next_job(now)
+    return bool(nxt and not nxt["result"])
+
+def may_poll(job):
+    """Sends go first, but a rejection or a finished task is only visible by polling.
+    Let the least recently observed job through once per POLL_GAP. Older tasks are looked
+    at less often: opening a chat far down the sidebar can hold the page for minutes, and one
+    stuck task must not cost everybody that much between any two sends."""
+    pending=has_pending_send()
+    now=time.time()
+    with tx():
+        due=[r["job"] for r in db.execute("""SELECT job FROM jobs WHERE status='generating' AND (polled_at IS NULL OR polled_at>?
+          OR ?-polled_at>=(?-coalesce(sent_at,created))*?) ORDER BY coalesce(polled_at,0),seq""",(now,now,now,POLL_AGE_SHARE))]
+        if job not in due:
+            return False
+        if pending:
+            last=db.execute("SELECT max(polled_at) FROM jobs WHERE status='generating'").fetchone()[0] or 0
+            if due[0]!=job or 0<=now-last<POLL_GAP:
+                return False
+        db.execute("UPDATE jobs SET polled_at=? WHERE job=? AND status='generating'",(now,job))
+    return True
 
 def other_generating(job):
     return bool(db.execute("SELECT 1 FROM jobs WHERE status='generating' AND job!=? LIMIT 1",(job,)).fetchone())
 
 TRANSIENT_OPEN_ERRORS=("Sidebar navigation timed out","Sidebar link obstructed")
-TRANSIENT_WAIT_SUBSTRINGS=("waitForFunction timed out","waitForSelector timed out","page.click timed out","intercepts pointer events","Browser interrupted")
+TRANSIENT_WAIT_SUBSTRINGS=("waitForFunction timed out","waitForSelector timed out","page.click timed out","intercepts pointer events","Browser interrupted","Page.getFrameTree","renderer is probably hung")
+# Retried only while "submitting" is exactly False, which means that send was never clicked.
+TRANSIENT_PRE_SUBMIT_SUBSTRINGS=("Page.getFrameTree","renderer is probably hung","matched 0 elements","waitForFunction timed out","waitForSelector timed out","page.click timed out","page.evaluate on Page","intercepts pointer events","Attachment chip not ready")
+PRE_SUBMIT_RETRIES=3
+FETCH_RETRIES=3
+UNCLEAR_HOLD=300           # An unclear send stops new sends at most this long while it is looked into.
+UNCLEAR_SLOT=3600          # Afterwards it only keeps its slot, until any task would be over.
+RECONCILE_WAIT=150         # Watch its page this long for the chat.
+AGENT_IDLE_MAX=900         # Sub-agents stopped, but no final answer for this long: give up.
 
 def is_transient_wait_error(err):
     if not err:
         return False
     return err in TRANSIENT_OPEN_ERRORS or any(s in err for s in TRANSIENT_WAIT_SUBSTRINGS)
 
+def undelivered(res,dl_dir):
+    """--download-dir means that a file is the deliverable. Text alone does not complete it."""
+    if not dl_dir or res.get("status")!="completed" or (res.get("downloadSummary") or {}).get("ok"):
+        return None
+    return "Attachment could not be downloaded" if res.get("artifacts") else "Task ended without the requested attachment"
+
+def settle(job,res):
+    """Store the final result of a task that really ran, and credit the window for it."""
+    with tx():
+        row=get(job)
+        running=db.execute("SELECT count(*) FROM jobs WHERE status='generating' AND job!=?",(job,)).fetchone()[0]
+        finish(job,res["status"],result=json.dumps(res))
+        if res["status"]=="completed":
+            on_task_accepted(row["sent_at"],time.time(),running)
+
+def reconcile(job,res,received):
+    """Look for the chat of an unclear send on its own page. True: found, observe it as usual.
+    A quota refusal is then read as its reply and sent again like any other refusal."""
+    row=get(job)
+    tab=res["tab"]
+    found=browser("reconcile",message=row["message"],wait=RECONCILE_WAIT,space=row["space"],reuse=True,tab=tab,job=job,project=row["project"])
+    if found.get("tab") and found.get("cleanupSpace") is None:
+        (ROOT/f"release-space-{tab['spaceId']}").unlink(missing_ok=True)     # Given back already.
+    with tx():
+        if get(job)["status"]!="uncertain":     # Resolved by hand meanwhile.
+            return False
+        if found.get("matched"):
+            received(dict(found,tab=tab))
+            change(job,"generating",result=None)
+        else:
+            finish(job,"uncertain",result=json.dumps(dict(res,released=True)))
+    log_event("reconciled",job=job,project=row["project"],matched=bool(found.get("matched")),cid=found.get("id"),
+              draft=found.get("draft"),error=found.get("error"))
+    return bool(found.get("matched"))
+
 def process(job,status):
     row=get(job)
+    att_objs=json.loads(row["attachments"]) if row["attachments"] else []
+    dl_dir=row["download_dir"] or None
+    att_ev={"attachCount":len(att_objs),"attachBytes":sum(x.get("bytes",0) for x in att_objs)} if att_objs else {}
     def received(r):
         if not r.get("id") or not r.get("turn") or (row["cid"] and row["cid"]!=r["id"]):
             raise ValueError("Unmatched receipt")
-        change(job,"generating",cid=r["id"],turn=r["turn"],sent=json.dumps(r),message=None)
+        # Message and attachments stay until the task leaves the queue: Gemini reports a full
+        # task quota as a reply to an accepted message, and only then can we send it again.
+        change(job,"generating",cid=r["id"],turn=r["turn"],sent=json.dumps(r),origin_cid=row["cid"],
+               sent_at=time.time(),polled_at=None,not_before=None)
+        db.execute("UPDATE jobs SET cid=? WHERE status='queued' AND cid=?",(r["id"],"pending-"+str(row["seq"])))
+        log_event("send_ok",job=job,project=row["project"],cid=r["id"],turn=r["turn"],
+                  spaceId=(r.get("tab") or {}).get("spaceId"),tab=(r.get("tab") or {}).get("label"),
+                  typedMs=r.get("typedMs"),thinkingLevel=r.get("thinkingLevel"),**att_ev,**rate_snapshot())
     if status=="sending":
         nav_retries=0
+        msg_len=len(row["message"] or "")
         while True:
-            res=browser("send",row["cid"],message=row["message"],space=row["space"],receipt=received)
+            if att_objs:
+                verify_spooled_attachments(att_objs)
+            t0=time.monotonic()
+            res=browser("send",row["cid"],message=row["message"],space=row["space"],receipt=received,job=job,project=row["project"],attachments=att_objs,download_dir=dl_dir)
+            elapsed_ms=int((time.monotonic()-t0)*1000)
             err=res.get("error")
             retry_idle=err=="No idle Gemini tab"
-            retry_nav=err in TRANSIENT_OPEN_ERRORS and nav_retries<2
+            retry_nav=(err in TRANSIENT_OPEN_ERRORS or any(s in (err or "") for s in TRANSIENT_PRE_SUBMIT_SUBSTRINGS)) and nav_retries<PRE_SUBMIT_RETRIES
             if not (retry_idle or retry_nav) or res.get("submitting") is not False:
                 break
             if retry_nav:
                 nav_retries+=1
+            log_event("send_retry",job=job,project=row["project"],error=err,elapsedMs=elapsed_ms,
+                      msgLen=msg_len,diagnostic=res.get("diagnostic"),**att_ev,**rate_snapshot())
             change(job,"queued",result=json.dumps({"waitingFor":err,"diagnostic":res.get("diagnostic")}))
             time.sleep(4)
             while (next_state:=claim(job))=="queued":
@@ -251,18 +781,40 @@ def process(job,status):
             if next_state!="sending":
                 return
         row=get(job)
+        if res.get("rateLimited") and (row["sent"] or res.get("submitting") is False):
+            throttled(job,res)
+            return
         if not row["sent"]:
             safe=res.get("submitting") is False
-            if res.get("error")=="Gemini task consent required":
-                change(job,"consent",message=None,result=json.dumps(res))
+            err=res.get("error")
+            if err=="Gemini task consent required":
+                finish(job,"consent",result=json.dumps(res))
+                log_event("risk_signal",signal="consent",job=job,project=row["project"],error=err,msgLen=msg_len,diagnostic=res.get("diagnostic"),**att_ev,**rate_snapshot())
                 return
-            if res.get("error")=="Google verification required":
-                change(job,"verification",message=None,result=json.dumps(res))
+            if err=="Google verification required":
+                finish(job,"verification",result=json.dumps(res))
+                log_event("risk_signal",signal="verification",job=job,project=row["project"],error=err,msgLen=msg_len,diagnostic=res.get("diagnostic"),**att_ev,**rate_snapshot())
                 return
-            change(job,"failed" if safe else "uncertain",message=None,result=json.dumps(res))
-            return
-        if res.get("status") in ("completed","error","needs_input") and res.get("turn")==row["turn"]:
-            change(job,res["status"],result=json.dumps(res))
+            final_st="failed" if safe else "uncertain"
+            held=(res.get("tab") or {}).get("spaceId")
+            look=not safe and not row["cid"] and isinstance(held,int)
+            if not safe and isinstance(held,int):
+                release_later(held)
+            if look:
+                change(job,final_st,result=json.dumps(res))     # Keep the text: a refusal is sent again.
+            else:
+                finish(job,final_st,result=json.dumps(res))
+            log_event("send_fail" if safe else "risk_signal",signal=None if safe else "uncertain",
+                      status=final_st,job=job,project=row["project"],error=err,submitting=res.get("submitting"),
+                      msgLen=msg_len,diagnostic=res.get("diagnostic"),**att_ev,**rate_snapshot())
+            if not look or not reconcile(job,res,received):
+                return
+            row=get(job)
+            res={}
+        if res.get("status") in ("completed","error","needs_input") and res.get("turn")==row["turn"] and not res.get("fetchFailed") and not undelivered(res,dl_dir):
+            settle(job,res)
+            log_event("wait_done",status=res["status"],job=job,project=row["project"],cid=row["cid"],
+                      turn=row["turn"],error=res.get("error"),**att_ev,**rate_snapshot())
             return
     sent_info=json.loads(row["sent"])
     tab=sent_info.get("tab")
@@ -270,58 +822,107 @@ def process(job,status):
     if shared and status=="sending":
         time.sleep(3)
     transient_wait_errors=0
+    fetch_retries=0
+    idle_since=None
     while True:
         if shared:
-            if has_pending_send():
+            # One poll at a time may line up for the page, and it asks again when its turn comes.
+            # Otherwise a full window queues a dozen polls ahead of the send that a free slot allows.
+            with (ROOT/"poll.lock").open("a") as turn_lock:
+                fcntl.flock(turn_lock,fcntl.LOCK_EX)
+                res=browser("wait",row["cid"],wait=0 if other_generating(job) else 10,turn=row["turn"],space=row["space"],reuse=False,job=job,project=row["project"],download_dir=dl_dir) if may_poll(job) else None
+            if res is None:
+                if get(job)["status"]!="generating":     # Closed from outside: nothing left to observe.
+                    return
                 time.sleep(2)
                 continue
-            poll_wait=0 if other_generating(job) else 10
-            res=browser("wait",row["cid"],wait=poll_wait,turn=row["turn"],space=row["space"],reuse=False)
         else:
-            res=browser("wait",row["cid"],wait=240,turn=row["turn"],space=row["space"],reuse=True,tab=tab)
+            res=browser("wait",row["cid"],wait=240,turn=row["turn"],space=row["space"],reuse=True,tab=tab,job=job,project=row["project"],download_dir=dl_dir)
         state=res["status"]
         if state in ("completed","error","needs_input") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
-            change(job,state,result=json.dumps(res))
+            if res.get("rateLimited"):
+                throttled(job,res)
+                return
+            # The task is done, only its text is missing: look again, never send again.
+            missing=undelivered(res,dl_dir)
+            if (res.get("fetchFailed") or missing) and fetch_retries<FETCH_RETRIES:
+                fetch_retries+=1
+                log_event("fetch_retry",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],retry=fetch_retries,error=res.get("error") or missing)
+                time.sleep(5)
+                continue
+            if missing:
+                state="error"
+                res=dict(res,status=state,error=missing,deliveryMissing=True)
+            settle(job,res)
+            dl_sum=res.get("downloadSummary") or {}
+            dl_ev={"downloadCount":dl_sum.get("total"),"downloadOk":dl_sum.get("ok")} if dl_sum else {}
+            log_event("wait_done" if state=="completed" else "risk_signal",
+                      signal=None if state=="completed" else state,status=state,job=job,project=row["project"],
+                      cid=row["cid"],turn=row["turn"],error=res.get("error"),
+                      replyLen=len(res.get("reply") or ""),elapsedSec=round(time.time()-row["created"],1),**dl_ev,**rate_snapshot())
             return
         if shared and state=="failed" and res.get("error") in ("No idle Gemini tab","Page changed","Chat not found in sidebar"):
             change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"diagnostic":res.get("diagnostic")}))
+            log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"))
             time.sleep(5)
             continue
         if shared and state=="failed" and is_transient_wait_error(res.get("error")) and transient_wait_errors<5:
             transient_wait_errors+=1
             change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"retry":transient_wait_errors,"diagnostic":res.get("diagnostic")}))
+            log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],retry=transient_wait_errors,error=res.get("error"))
             time.sleep(min(8,2*transient_wait_errors))
             continue
         if state not in ("pending","generating"):
             change(job,"paused",result=json.dumps(res))
+            log_event("risk_signal",signal="paused",status="paused",job=job,project=row["project"],
+                      cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"),**rate_snapshot())
             return
         transient_wait_errors=0
-        time.sleep(8 if shared and other_generating(job) else 2)
+        if not res.get("awaitingFinal"):
+            idle_since=None
+        elif idle_since is None:
+            idle_since=time.monotonic()
+        elif time.monotonic()-idle_since>=AGENT_IDLE_MAX:
+            res=dict(res,status="error",error="Sub-agents stopped without a final answer")
+            settle(job,res)
+            log_event("risk_signal",signal="error",status="error",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],error=res["error"],**rate_snapshot())
+            return
+        if att_objs:
+            time.sleep(15 if shared and other_generating(job) else 10)
+        else:
+            time.sleep(8 if shared and other_generating(job) else 2)
 
 def kick():
     for row in db.execute("SELECT job,seq FROM jobs WHERE status IN ('queued','sending','generating')"):
-        with (ROOT/("worker-"+str(row["seq"]))).open("a") as lock:
-            try:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            fcntl.flock(lock,fcntl.LOCK_UN)
+        if worker_running(row["seq"]):
+            continue
         subprocess.Popen([sys.executable,str(SCRIPT),"_worker",row["job"]],
                          cwd=ROOT,start_new_session=True,stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
-def enqueue(a,message):
+def enqueue(a,message,attachments=None,download_dir=None):
     job=a.request or uuid.uuid4().hex
-    fingerprint=hashlib.sha256(json.dumps([a.id,message]).encode()).hexdigest()
-    with tx():
-        old=db.execute("SELECT fingerprint FROM jobs WHERE job=?",(job,)).fetchone()
-        if old and old[0]!=fingerprint:
-            raise SystemExit("Request already used with different input")
-        if not old:
-            now=time.time()
-            db.execute("""INSERT INTO jobs(job,project,priority,cid,status,message,fingerprint,created,updated,space)
-                          VALUES(?,?,?,?,'queued',?,?,?,?,?)""",
-                       (job,Path.cwd().name,a.priority,a.id,message,fingerprint,now,now,uuid.uuid4().hex[:16]))
+    att_objs=attachments or []
+    att_meta=[{k:x[k] for k in ("name","bytes","sha256")} for x in att_objs]
+    fp_parts=[a.id,message]+([att_meta] if att_meta else [])+([{"download_dir":download_dir}] if download_dir else [])
+    fingerprint=hashlib.sha256(json.dumps(fp_parts).encode()).hexdigest()
+    spooled=[]
+    committed=False
+    try:
+        with tx():
+            old=db.execute("SELECT fingerprint FROM jobs WHERE job=?",(job,)).fetchone()
+            if old and old[0]!=fingerprint:
+                raise SystemExit("Request already used with different input")
+            if not old:
+                spooled=spool_attachments(job,att_objs) if att_objs else []
+                now=time.time()
+                db.execute("""INSERT INTO jobs(job,project,priority,cid,status,message,attachments,download_dir,fingerprint,created,updated,space)
+                              VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                           (job,Path.cwd().name,a.priority,a.id,message,json.dumps(spooled,ensure_ascii=False) if spooled else None,download_dir,fingerprint,now,now,uuid.uuid4().hex[:16]))
+        committed=True
+    finally:
+        if spooled and not committed:
+            cleanup_spool(job,spooled)
     emit(dict(job=job,status=get(job)["status"],reused=bool(old)))
     kick()
     if a.enqueue:
@@ -330,17 +931,22 @@ def enqueue(a,message):
 
 def follow(job,seconds,submit=False):
     end=None if submit else time.monotonic()+seconds
+    announced=None
     while True:
         row=get(job)
         if submit and row["status"]=="queued":
-            blocker=db.execute("SELECT job,status FROM jobs WHERE status IN ('verification','consent','uncertain') LIMIT 1").fetchone()
+            blocker=db.execute("SELECT job,status FROM jobs WHERE status IN ('verification','consent') LIMIT 1").fetchone() or unclear(time.time())[0]
             if blocker:
-                emit(dict(view(row),blockedBy=dict(blocker)))
+                emit(dict(view(row),blockedBy=dict(job=blocker["job"],status=blocker["status"])))
                 return
-        if submit and row["sent"] and end is None:
+        if submit and row["sent"] and row["sent"]!=announced:
+            # Announced again when a refused task was sent anew: its id and turn differ.
             emit(dict(json.loads(row["sent"]),job=job))
-            end=time.monotonic()+seconds
-        if row["status"] not in ("queued","sending","generating") or (end is not None and time.monotonic()>=end):
+            announced=row["sent"]
+            end=time.monotonic()+seconds if end is None else end
+        # An unclear send that still has its text is being looked into. The answer follows shortly.
+        looking=row["status"]=="uncertain" and row["message"] is not None and time.time()-row["updated"]<UNCLEAR_HOLD
+        if (row["status"] not in ("queued","sending","generating") and not looking) or (end is not None and time.monotonic()>=end):
             emit(view(row,True))
             if row["status"] in ("failed","uncertain","verification","consent","paused","cancelled","error"):
                 sys.exit(1)
@@ -353,28 +959,38 @@ def main():
         return worker(sys.argv[2])
     parser=argparse.ArgumentParser()
     sub=parser.add_subparsers(dest="action",required=True)
-    for action in ("list","all","send","wait","status","read","job","cancel","resume","resolve","queue","config","diagnose"):
+    for action in ("list","all","send","wait","status","read","download","job","cancel","resume","resolve","queue","config","diagnose"):
         p=sub.add_parser(action)
-        if action in ("status","read","wait"):
+        if action in ("status","read","wait","download"):
             p.add_argument("id")
         if action=="send":
             p.add_argument("id",nargs="?",default="")
             p.add_argument("--priority",type=int,default=0)
             p.add_argument("--request")
             p.add_argument("--enqueue",action="store_true")
+            p.add_argument("--attach",action="append",default=[])
+            p.add_argument("--download-dir")
         if action in ("job","cancel","resume","resolve"):
             p.add_argument("job")
         if action=="resolve":
             p.add_argument("--confirmed-inactive",action="store_true",required=True)
-        if action=="wait":
+        if action in ("wait","read","download"):
             p.add_argument("--turn")
+        if action in ("wait","read"):
+            p.add_argument("--download-dir")
+            p.add_argument("--download-name")
+        if action=="download":
+            p.add_argument("--out",required=True)
+            p.add_argument("--name")
         if action in ("send","wait","job","read","status"):
-            p.add_argument("--wait",type=int,default=300 if action in ("send","wait") else 0)
+            p.add_argument("--wait",type=int,default=None if action=="send" else (300 if action=="wait" else 0))
         if action=="config":
             p.add_argument("--limit",type=int)
         if action=="queue":
             p.add_argument("--history",action="store_true")
     a=parser.parse_args()
+    if a.action=="send" and a.wait is None:
+        a.wait=600 if a.attach else 300
     if getattr(a,"wait",0)<0:
         parser.error("invalid wait")
     cid=getattr(a,"id","")
@@ -384,18 +1000,27 @@ def main():
         parser.error("empty turn")
     if a.action=="diagnose":
         # Metadata only. Never claim a space or evaluate a page here.
-        cfg=load_config()
         report=ROOT/"availability.json"
         previous=json.loads(report.read_text()) if report.exists() else {}
-        script="const known=new Set("+json.dumps(recent_spaces())+");const pid="+json.dumps(cfg["profileId"])+";"+"""const rows=(await listTaskSpaces()).filter(s=>s.profileId===pid)
+        script="const known=new Set("+json.dumps(recent_spaces())+");"+"const pid="+json.dumps(load_config()["profileId"])+";"+"""const rows=(await listTaskSpaces()).filter(s=>s.profileId===pid)
         console.log("SPACES "+JSON.stringify(rows.map(s=>({id:s.id,owner:s.ownership,
             named:known.has(s.name)||s.name?.startsWith("Gemini-"),gemini:s.recentTabTitles?.some(t=>/Google Gemini|gemini\\.google\\.com/i.test(t))}))))"""
         result=subprocess.run(EGO,input=script,text=True,capture_output=True,check=True)
         spaces=next(json.loads(line[7:]) for line in (result.stdout+"\n"+result.stderr).splitlines() if line.startswith("SPACES "))
-        emit(dict(profileId=cfg["profileId"],spaces=spaces,lastProbe=previous))
+        emit(dict(spaces=spaces,lastProbe=previous))
         return
+    if a.action=="download":
+        dl_dir=validate_download_dir(a.out)
+        res=browser("download",cid,0,getattr(a,"turn",None),download_dir=dl_dir,download_name=getattr(a,"name",None))
+        dl_sum=res.get("downloadSummary") or {}
+        log_event("download_done",cid=cid,turn=res.get("turn"),downloadDir=dl_dir,
+                  downloadCount=dl_sum.get("total"),downloadOk=dl_sum.get("ok"),downloadFailed=dl_sum.get("failed"),
+                  error=res.get("error"))
+        emit(res)
+        return int(res.get("status")=="failed" or (dl_sum.get("failed",0)>0 and dl_sum.get("ok",0)==0))
     if a.action in ("status","read","wait","list","all"):
-        res=browser(a.action,cid,getattr(a,"wait",0),getattr(a,"turn",None))
+        dl_dir=validate_download_dir(a.download_dir) if getattr(a,"download_dir",None) else None
+        res=browser(a.action,cid,getattr(a,"wait",0),getattr(a,"turn",None),download_dir=dl_dir,download_name=getattr(a,"download_name",None))
         emit(res)
         return int(res.get("status")=="failed")
     init()
@@ -405,18 +1030,22 @@ def main():
         message=sys.stdin.read().rstrip("\n")
         if not message.strip() or any(ord(c)<32 and c!="\n" for c in message):
             parser.error("need nonempty text without tabs or control characters")
-        return enqueue(a,message)
+        attachments=validate_attachments(a.attach)
+        dl_dir=validate_download_dir(a.download_dir) if a.download_dir else None
+        return enqueue(a,message,attachments,dl_dir)
     if a.action=="config":
         if a.limit is not None:
             if a.limit<1:
                 parser.error("limit must be positive")
+            if a.limit>HARD_CAP:
+                parser.error(f"limit must not exceed {HARD_CAP}: Gemini runs at most {PLATFORM_CAP} tasks at once")
             db.execute("UPDATE settings SET v=? WHERE k='limit'",(a.limit,))
-        emit(dict(limit=limit(),sendLimit=1))
+        emit(dict(limit=limit(),sendLimit=1,**scheduler_state()))
     elif a.action=="queue":
         if not a.history:
             kick()
         where="" if a.history else "WHERE status IN ('queued','sending','generating','paused','uncertain','verification','consent')"
-        emit(dict(limit=limit(),sendLimit=1,jobs=[view(r) for r in db.execute("SELECT * FROM jobs "+where+" ORDER BY seq")]))
+        emit(dict(limit=limit(),sendLimit=1,**scheduler_state(),jobs=[view(r) for r in db.execute("SELECT * FROM jobs "+where+" ORDER BY seq")]))
     elif a.action=="job":
         if get(a.job)["status"] in ("queued","generating"):
             kick()
@@ -427,11 +1056,16 @@ def main():
             if a.action=="cancel":
                 if row["status"]!="queued":
                     parser.error("only queued jobs can be cancelled")
-                change(a.job,"cancelled",message=None)
+                finish(a.job,"cancelled")
             elif a.action=="resolve":
                 if row["status"] not in ("uncertain","verification","consent","paused"):
                     parser.error("only blocked jobs may be resolved")
-                change(a.job,"closed")
+                finish(a.job,"closed")
+                space=json.loads(row["result"] or "{}").get("space")
+                if isinstance(space,int) and row["status"]!="paused" and not json.loads(row["result"]).get("released"):
+                    # An unclear send keeps the page for inspection. Now hand it back, or nobody ever could.
+                    # A file of its own: held-space belongs to whoever holds page.lock right now.
+                    (ROOT/f"release-space-{space}").touch()
             elif row["status"]=="paused":
                 change(a.job,"generating",result=None)
         if a.action!="cancel":

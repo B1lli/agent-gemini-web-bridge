@@ -27,6 +27,9 @@ if a['action']=='send':
     if key=='failed':
         out(status='failed',submitting=False)
         sys.exit()
+    if key=='idleBackoff':
+        out(status='failed',submitting=False,error='No idle Gemini tab')
+        sys.exit()
     if key=='navRetry':
         cnt=Path.home()/'navRetry.cnt'
         n=int(cnt.read_text()) if cnt.exists() else 0
@@ -36,8 +39,21 @@ if a['action']=='send':
             sys.exit()
     log('sent')
     tab={'spaceId':8,'label':'p1'} if key.startswith('shared') else None
-    out(id=cid,turn=key,status='sent',**({'tab':tab} if tab else {}))
+    att=a.get('attachments') or []
+    out(id=cid,turn=key,status='sent',**({'tab':tab} if tab else {}),**({'attachCount':len(att)} if att else {}))
     out(id=cid,turn=key,status='generating',**({'tab':tab} if tab else {}))
+elif a['action']=='download':
+    key=a.get('turn') or 'dlTurn'
+    cid=a['id']
+    dl_dir=Path(a['downloadDir'])
+    dl_dir.mkdir(parents=True,exist_ok=True)
+    name=a.get('downloadName') or 'result.zip'
+    fname='filtered.docx' if 'docx' in name.lower() else 'result.zip'
+    dest=dl_dir/fname
+    dest.write_bytes(b'PK\x03\x04stub')
+    out(id=cid,turn=key,status='completed',downloadDir=str(dl_dir),
+        downloads=[{'name':fname,'path':str(dest),'bytes':10,'sha256':'stubsha','kind':'direct','format':Path(fname).suffix.lstrip('.'),'status':'ok'}],
+        downloadSummary={'total':1,'ok':1,'failed':0,'skipped':0})
 else:
     key=a['turn']
     cid=a['id']
@@ -57,4 +73,13 @@ else:
         sys.exit()
     time.sleep(5 if key.startswith("burst") else .65)
     log('done')
-    out(id=cid,turn=key,status='completed',reply='reply'+key)
+    extra={}
+    if a.get('downloadDir'):
+        dl_dir=Path(a['downloadDir'])
+        dl_dir.mkdir(parents=True,exist_ok=True)
+        dest=dl_dir/'bundle.zip'
+        dest.write_bytes(b'PK\x03\x04auto')
+        extra=dict(downloadDir=str(dl_dir),
+                   downloads=[{'name':'bundle.zip','path':str(dest),'bytes':10,'sha256':'autosha','kind':'direct','format':'zip','status':'ok'}],
+                   downloadSummary={'total':1,'ok':1,'failed':0,'skipped':0})
+    out(id=cid,turn=key,status='completed',reply='reply'+key,**extra)

@@ -18,6 +18,11 @@
   - Protects existing drafts and unknown busy chats; never closes user tabs.
   - SHA-256 request idempotency (`--request <uuid>`) prevents duplicate sends across crashes or timeouts.
   - Detects Google reCAPTCHA (`verification`) and Gemini Task handoff consent dialogs (`consent`), immediately handing control back to the user and halting queued sends until resolved (`resolve <job> --confirmed-inactive`).
+- **Adaptive Concurrency**: Gemini refuses extra tasks with an ordinary chat reply ("too many running tasks"). The queue recognizes it, shrinks the effective window, cools down and re-queues the refused task. Refusals never count as answers.
+- **Fair Scheduling**: Waiting time, bounded priority and per-project slot share decide who goes next, so no project starves.
+- **Attachments Both Ways**: `--attach <file>` uploads archives and documents; `--download-dir <dir>` or `download <chat>` saves the files that Gemini returns. With `--download-dir`, a task only completes once its file is saved.
+- **Sub-agent Aware**: A task stays `generating` while its sub-agents work. Opening statements are not mistaken for the final answer.
+- **Self-Recovery**: Crashed or hung pages are released or replaced. An unclear send is looked up on its page, never sent twice, and blocks the queue for at most 5 minutes.
 - **Bilingual UI Support**: Works with both English and Chinese Gemini Web interfaces (`Send`/`发送`, `Tasks`/`任务`, `Copy`/`复制`, etc.).
 
 ---
@@ -95,6 +100,12 @@ EOF
 "$g" job "$r1" --wait 300
 "$g" job "$r2" --wait 300
 
+# Send an archive and save the returned files
+"$g" send --request "$(uuidgen)" --attach /abs/path/batch.zip --download-dir /abs/path/out --wait 600 <<'EOF'
+Unpack the archive, follow RUNBOOK.md and return result.zip
+EOF
+"$g" download "$chat_id" --out /abs/path/out
+
 # Follow up in an existing conversation
 "$g" send "$chat_id" --request "$(uuidgen)" --wait 300 <<'EOF'
 Follow-up question...
@@ -127,7 +138,8 @@ ego-browser nodejs + scripts/browser.js
 The offline regression suite runs in an isolated temporary `HOME` with a local stub `ego-browser` — zero live browser traffic:
 
 ```bash
-./tests/run
+./tests/run            # core regression
+./tests/run-scheduler  # scheduling, rate limits, recovery, attachments
 ```
 
 ## License

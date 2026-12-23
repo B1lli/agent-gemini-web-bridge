@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Remove leftover worker-N lock files. Dry run unless --apply. Safe to repeat.
+
+A file goes only when all of these hold: its name is worker-<number>, it is an empty
+regular file, the queue knows that job and will not start a worker for it again, and
+this script holds the exclusive lock, which proves that no live process uses it."""
+import argparse, fcntl, json, os, re, sqlite3, stat, sys
+from collections import Counter
+from pathlib import Path
+
+ROOT=Path.home()/".local/state/gemini-ego"
+FINISHED={"completed","error","needs_input","failed","closed","cancelled"}
+
+def inspect(path,status,apply):
+    if status is None:
+        return "kept_unknown_job"
+    if status not in FINISHED:
+        return "kept_active_job"
+    try:
+        fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return "already_gone"
+    except OSError:
+        return "kept_unexpected_file"
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size:
+            return "kept_unexpected_file"
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "kept_locked"
+        try:
+            if not os.path.samestat(info,os.lstat(path)):
+                return "kept_replaced"
+        except FileNotFoundError:
+            return "already_gone"
+        if apply:
+            os.unlink(path)
+        return "removed" if apply else "removable"
+    finally:
+        os.close(fd)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply",action="store_true",help="delete; without it only report")
+    a=parser.parse_args()
+    db=ROOT/"jobs.sqlite3"
+    if not db.exists():
+        sys.exit("No queue database, nothing checked")
+    conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=30)
+    counts=Counter()
+    try:
+        for path in sorted(ROOT.iterdir()):
+            match=re.fullmatch(r"worker-(\d{1,18})",path.name)
+            if match:
+                row=conn.execute("SELECT status FROM jobs WHERE seq=?",(int(match[1]),)).fetchone()
+                counts[inspect(path,row and row[0],a.apply)]+=1
+    finally:
+        conn.close()
+    print(json.dumps(dict(apply=a.apply,total=sum(counts.values()),**counts)))
+
+if __name__=="__main__":
+    main()

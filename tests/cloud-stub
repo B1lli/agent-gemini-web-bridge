@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Fake ego-browser with a cloud that has a real, hidden task quota (file: capacity)."""
+import fcntl,json,sys,time
+from pathlib import Path
+line=sys.stdin.readline()
+if not line.startswith('const args='):
+    sys.exit()
+a=json.loads(line[len('const args='):].split(';\n')[0]); sys.stdin.read()
+H=Path.home()
+LIMIT="Gemini concurrent task limit reached"
+def out(**kw): print('RESULT '+json.dumps(kw),flush=True)
+def cloud(fn):
+    with (H/'cloud.lock').open('a') as l:
+        fcntl.flock(l,fcntl.LOCK_EX)
+        f=H/'cloud.json'; d=json.loads(f.read_text()) if f.exists() else {}
+        r=fn(d); f.write_text(json.dumps(d)); return r
+def log(*x):
+    with (H/'events').open('a') as f: print(time.time(),*x,file=f)
+if a['action']=='send':
+    msg=a['message']
+    assert all(Path(x).read_bytes()==b'PAYLOAD' for x in a.get('attachments') or [])
+    time.sleep(.03)
+    if msg.startswith('popup') and not (H/(msg+'.seen')).exists():
+        (H/(msg+'.seen')).touch(); log('popup',msg,a['id'])
+        out(status='failed',submitting=False,rateLimited=True,error=LIMIT); sys.exit()
+    if msg=='broken' or msg=='flaky' and cloud(lambda d:d.setdefault('flaky-n',dict(msg='',rej=True,end=0,n=0)).update(n=d['flaky-n']['n']+1) or d['flaky-n']['n'])<3:
+        log('pagefail',msg,'-'); out(status='failed',submitting=False,error='page.waitForSelector timed out after 5000ms: [role=menu]'); sys.exit()
+    if msg in ('unclearlate','unclearlost') and not (H/(msg+'.seen')).exists():
+        (H/(msg+'.seen')).touch(); log('unclear',msg,'-')
+        if msg=='unclearlate': cloud(lambda d:d.__setitem__('late',dict(msg=msg,rej=True,end=0)))
+        out(status='failed',submitting=True,error='page.waitForFunction timed out after 45000ms',tab=dict(spaceId=8,label='p1')); sys.exit()
+    if msg=='unclearfollow':
+        log('unclear',msg,'-'); out(status='failed',submitting=True,error='page.waitForFunction timed out after 45000ms',tab=dict(spaceId=9,label='p1')); sys.exit()
+    if msg=='unclear':
+        log('unclear',msg,'-'); out(status='failed',submitting=True,rateLimited=True,error=LIMIT); sys.exit()
+    def start(d):
+        now=time.time(); n=sum(1 for v in d.values() if not v['rej'] and v['end']>now)
+        rej=msg.startswith('always') or n>=int((H/'capacity').read_text())
+        turn=f't{len(d)}'; d[turn]=dict(msg=msg,rej=rej,end=now+(.8 if msg.startswith('job') else 30 if msg.startswith('sharedslow') and msg!='sharedslow2' else .3)); return turn,rej,n
+    turn,rej,n=cloud(start)
+    cid=a['id'] or 'chat'+turn
+    log('REJ' if rej else 'RUN',msg,a['id'] or '-',cid,n+(not rej))
+    tab={'spaceId':8,'label':'p1'} if msg.startswith('shared') else None
+    out(id=cid,turn=turn,status='sent',**({'tab':tab} if tab else {}))
+    out(id=cid,turn=turn,status='generating',**({'tab':tab} if tab else {}))
+elif a['action']=='reconcile':
+    assert a['reuse'] and a['tab']==dict(spaceId=8,label='p1') and a['message']
+    log('look',a['message'],'-'); time.sleep(.2)
+    if a['message']=='unclearlate': out(status='sent',matched=True,id='chatlate',turn='late',tab=a['tab'])
+    else: out(status='unclear',id='',draft=True,tab=a['tab'])
+else:
+    t=cloud(lambda d:d[a['turn']])
+    if t['msg'].startswith('sharedslow'):
+        log('poll',t['msg'],'-'); time.sleep(.8)
+    if t['rej']: out(id=a['id'],turn=a['turn'],status='error',rateLimited=True,error=LIMIT); sys.exit()
+    left=t['end']-time.time()
+    if t['msg'].startswith('agents'):
+        n=cloud(lambda d:d[a['turn']].update(n=d[a['turn']].get('n',0)+1) or d[a['turn']]['n'])
+        if t['msg']=='agentsidle' or n<3: time.sleep(.1); out(id=a['id'],turn=a['turn'],status='generating',awaitingFinal=t['msg']=='agentsidle' or n==2); sys.exit()
+    if t['msg'].startswith('nofile'):
+        log('fetch',t['msg'],'-'); time.sleep(max(0,left))
+        ok=t['msg']=='nofilelate' and sum(' fetch nofilelate ' in l for l in (H/'events').read_text().splitlines())>2
+        out(id=a['id'],turn=a['turn'],status='completed',reply='text',**(dict(artifacts=[{}],downloadSummary=dict(total=1,ok=1,failed=0)) if ok else {})); sys.exit()
+    if t['msg'].startswith('shell'):
+        time.sleep(max(0,left))
+        log('fetch',t['msg'],'-')
+        if t['msg']=='shellgone' or sum(' fetch '+t['msg']+' ' in l for l in (H/'events').read_text().splitlines())<3:
+            out(id=a['id'],turn=a['turn'],status='error',fetchFailed=True,error='Answer finished but its text could not be read from the page'); sys.exit()
+    if left>0 and not a['wait']: out(id=a['id'],turn=a['turn'],status='generating'); sys.exit()
+    time.sleep(max(0,left)); out(id=a['id'],turn=a['turn'],status='completed',reply='reply:'+t['msg'])
