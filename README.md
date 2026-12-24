@@ -23,7 +23,7 @@
 - **Fair Scheduling**: Waiting time, bounded priority and per-project slot share decide who goes next, so no project starves.
 - **Attachments Both Ways**: `--attach <file>` uploads archives and documents; `--download-dir <dir>` or `download <chat>` saves the files that Gemini returns. With `--download-dir`, a task only completes once its file is saved.
 - **Sub-agent Aware**: A task stays `generating` while its sub-agents work. Opening statements are not mistaken for the final answer.
-- **60s Read-Only Sidebar Monitor (Anti-Risk Polling)**: Polls the already-rendered sidebar badges (`running` / `needs_input` / `unread` / `idle`) at most once every ~60s via a shared snapshot (`sidebar-state.json`, `0600`) without clicking into in-flight chats or triggering extra Google requests. Only opens a conversation to harvest when its running badge disappears, and recovers stale/orphan slots safely.
+- **12s Read-Only Sidebar Monitor (Fast, Zero-Network Polling)**: Polls the already-rendered sidebar badges (`running` / `needs_input` / `unread` / `idle`) at most once every ~12s via a shared snapshot (`sidebar-state.json`, `0600`) without clicking into in-flight chats or triggering extra Google requests. Immediately harvests conversations as soon as their running badge disappears, and recovers stale/orphan slots safely.
 - **Accurate Confirmation & Modal Handling**:
   - Detects Gemini Task sandbox confirmation cards (`<remy-confirmation-card-v2>`) with top priority (`needs_input`) and isolates post-decision replies across multi-container turns.
   - Strictly scoped dismissal of Gemini's `<digital-wellbeing-nudge>` ("Take a break" / "休息一下") overlay without ever touching confirmation cards, consent modals, or reCAPTCHA.

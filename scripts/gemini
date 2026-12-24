@@ -21,18 +21,18 @@ PRIORITY_CLAMP=20
 AGE_SECONDS=60              # One priority point is worth this much queueing time.
 SHARE_SECONDS=120           # One occupied slot costs a project this much (about p50 service time).
 FAIR_GRACE=60               # Below this head-of-line wait there is no contention to arbitrate.
-POLL_GAP=45                 # While runnable sends are pending, still observe one job this often.
+POLL_GAP=15                 # While runnable sends are pending, still observe one job this often.
 POLL_AGE_SHARE=.05         # Fallback poll interval grows with age, clamped between MIN and MAX.
 POLL_AGE_MIN_GAP=15
 POLL_AGE_MAX_GAP=180
-SIDEBAR_SCAN_INTERVAL=60    # At most one read-only sidebar DOM scan per minute globally.
-SIDEBAR_SCAN_FAIL_BACKOFF=30
-SIDEBAR_MAX_AGE=90
-SIDEBAR_FRESH_GRACE=45      # Defer ordinary harvest until receipt is at least this old.
+SIDEBAR_SCAN_INTERVAL=12    # Fast local read-only sidebar DOM scan (zero network requests).
+SIDEBAR_SCAN_FAIL_BACKOFF=10
+SIDEBAR_MAX_AGE=45
+SIDEBAR_FRESH_GRACE=30      # Defer ordinary harvest until receipt is at least this old.
 SIDEBAR_SCAN_TIMEOUT=25     # Subprocess watchdog for scan_sidebar (evaluate has no native timeout).
 WAIT_OP_TIMEOUT=120         # Hard end-to-end watchdog for shared wait/harvest holding page.lock.
-HARVEST_BACKOFF=90          # Re-open suppression if a harvested chat is still generating.
-MISSING_FRESH_FALLBACK=180  # Fallback probe interval for jobs off the top sidebar viewport.
+HARVEST_BACKOFF=30          # Re-open suppression if a harvested chat is still generating.
+MISSING_FRESH_FALLBACK=45   # Fallback probe interval for jobs off the top sidebar viewport.
 ZOMBIE_PROBE_AGE=1800       # Escalate verification probe priority at 30m (never auto-fails).
 RUNNING_ANOMALY_PROBE=900   # Rare sanity probe when a job reports 'running' >= 30m.
 AWAITING_GAP_MAX=300        # Exceeds POLL_AGE_MAX_GAP (180s) + latency so valid polls accumulate safely.
@@ -1503,7 +1503,7 @@ def process(job,status):
                 if quick[2]=="sidebar_running":
                     idle_since=None
                     last_awaiting_obs=None
-                time.sleep(10 if quick[2]=="sidebar_running" else 2)
+                time.sleep(4 if quick[2]=="sidebar_running" else 2)
                 continue
             # Non-blocking poll.lock so competing workers never pile up behind one slow page.
             # Accounting & settlement happen inside poll.lock so the next acquirer sees fresh state.
