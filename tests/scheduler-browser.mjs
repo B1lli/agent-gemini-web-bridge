@@ -1307,3 +1307,105 @@ async function autoApproveSafeSuite(){
   console.log("PASS Remy safe auto-approve: expand-before-check, strict sandbox allowlist, turn-pointer advance, fail-closed denylist & adoptApprovedTurn")
 }
 await autoApproveSafeSuite()
+
+// Regression: wedged SPA router reload on agent tab (never on user/obstructed tab),
+// early-stop expand(true, selector), and scan_sidebar selecting the freshest tab with most tracked matches.
+async function sidebarNavReloadSuite(){
+  fs.rmSync(os.homedir()+"/.local/state/gemini-ego/availability.json",{force:true})
+  fs.rmSync(os.homedir()+"/.local/state/gemini-ego/monitor-gate.json",{force:true})
+  async function navCase({openedBy="agent",obstruct=false,expandNeeded=false}){
+    let cur="oldChat",clicks=0,gotos=[],wheels=0,targetPresent=!expandNeeded,out
+    const page={
+      url:()=>base+"/"+cur,
+      goto(u){gotos.push(u);cur=u.split("/").pop()},
+      snapshot(){},
+      waitForSelector(){},
+      waitForFunction(cb,arg,opts){
+        if(opts?.timeout===6000 && cur!=="targetChat") throw Error("page.waitForFunction timed out after 6000ms")
+      },
+      mouse:{move(){},wheel(){wheels++;if(wheels>=1)targetPresent=true}},
+      evaluate(cb,arg){
+        const c=cb.toString()
+        if(c.includes("reCAPTCHA") || c.includes("digital-wellbeing-nudge")) return false
+        if(c.includes("const account")) return {
+          verified:true,task:true,model:"Neon",draft:"",focused:false,busy:false,
+          url:base+"/"+cur,
+          turns:[{turn:cur==="targetChat"?"t2":"t1",answer:"ok-"+cur,done:true}]
+        }
+        if(c.includes("if(!el) return false") || c.includes("!!document.querySelector(sel)")) return targetPresent
+        if(c.includes("scrollIntoView")) return undefined
+        if(c.includes("remaining:")) return {count:20+wheels*10,x:50,y:200,visible:true,remaining:5000}
+        if(c.includes("querySelector")) return targetPresent
+        return false
+      },
+      click(){
+        clicks++
+        if(obstruct) throw Error("page.click timed out after 3006ms: <div> intercepts pointer events")
+        if(expandNeeded && clicks===1) cur="targetChat"
+      }
+    }
+    const space={id:7,name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}
+    await new Fn('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)(
+      ()=>[profile],()=>assert.fail("no new space"),
+      {action:"wait",id:"targetChat",turn:"t2",wait:0,preferred:7,clientPid:99},
+      {log:r=>{if(r.startsWith("RESULT "))out=JSON.parse(r.slice(7))}},
+      ()=>[space],()=>assert.fail(),
+      ()=>({tabs:()=>[{label:"p449",openedBy,url:base+"/oldChat",page}]}),
+      cb=>cb()
+    )
+    return {out,clicks,gotos,wheels}
+  }
+  // 1. Wedged agent tab: 3 silent clicks -> reloads directly to targetChat and succeeds.
+  const rAgent=await navCase({openedBy:"agent"})
+  assert.deepEqual([rAgent.clicks,rAgent.gotos.length,rAgent.gotos[0],rAgent.out.status,rAgent.out.reply],[3,1,base+"/targetChat","completed","ok-targetChat"])
+  // 2. User tab: NEVER reloads; preserves exact Sidebar navigation timed out.
+  const rUser=await navCase({openedBy:"unknown"})
+  assert.deepEqual([rUser.clicks,rUser.gotos.length,rUser.out.error],[3,0,"Sidebar navigation timed out"])
+  // 3. Obstructed agent tab: NEVER reloads; preserves Sidebar link obstructed.
+  const rObs=await navCase({openedBy:"agent",obstruct:true})
+  assert.deepEqual([rObs.clicks,rObs.gotos.length,rObs.out.error],[3,0,"Sidebar link obstructed"])
+  // 4. expand(true, selector) stops immediately after target link appears (1 wheel, not 60 loops).
+  const rExp=await navCase({openedBy:"agent",expandNeeded:true})
+  assert.deepEqual([rExp.wheels,rExp.clicks,rExp.gotos.length,rExp.out.reply],[1,1,0,"ok-targetChat"])
+  // 5. scan_sidebar with stale p214 (0 tracked matches) + fresh p449 (2 tracked matches) selects p449!
+  let scanOut
+  const mkScanTab=(label,cids)=>({
+    label,openedBy:"agent",url:base,
+    page:{
+      url:()=>base,goto(){assert.fail()},click(){assert.fail()},snapshot(){assert.fail()},
+      evaluate(cb,arg){
+        const items=cids.map(({cid,badge})=>({
+          getClientRects:()=>[1],getBoundingClientRect:()=>({width:200,height:32}),
+          checkVisibility:()=>true,getAttribute:k=>k==="data-conversation-id"?"c_"+cid:"",
+          querySelector:s=>{
+            if(s.startsWith("a[href")) return {href:base+"/"+cid}
+            if(s==="remy-goal-status-badge") return badge?{querySelectorAll:q=>q.includes(badge)?[{getClientRects:()=>[1],getBoundingClientRect:()=>({width:12,height:12}),checkVisibility:()=>true}]:[]}:null
+            return null
+          }
+        }))
+        const doc={
+          querySelector:s=>s.includes("gem-open-account-menu")?{innerText:"Example User Ultra"}:null,
+          querySelectorAll:s=>s==='gem-nav-list-item[data-test-id="conversation"]'?items:[]
+        }
+        return Function("document","location","getComputedStyle","return ("+cb.toString()+")")(doc,{origin:"https://gemini.google.com",pathname:"/u/1/app"},()=>({visibility:"visible",opacity:"1"}))(arg)
+      }
+    }
+  })
+  await new Fn('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)(
+    ()=>[profile],()=>assert.fail(),
+    {action:"scan_sidebar",preferred:7,clientPid:99,trackedCids:["fresh1","fresh2"]},
+    {log:r=>{if(r.startsWith("RESULT "))scanOut=JSON.parse(r.slice(7))}},
+    ()=>[{id:7,name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}],
+    ()=>assert.fail(),
+    ()=>({handOff(){},tabs:()=>[
+      mkScanTab("p214",[{cid:"ancient1",badge:"unread"}]),
+      mkScanTab("p449",[{cid:"fresh1",badge:"unread"},{cid:"fresh2",badge:"in-progress"}])
+    ]}),
+    cb=>cb()
+  )
+  assert.equal(scanOut.status,"ok")
+  assert.equal(scanOut.diagnostic.scannedTab,"p449")
+  assert.deepEqual(scanOut.items,{fresh1:{state:"unread"},fresh2:{state:"running"}})
+  console.log("PASS wedged sidebar nav reload (agent-only), early-stop expand, and scan_sidebar freshest-tab selection")
+}
+await sidebarNavReloadSuite()

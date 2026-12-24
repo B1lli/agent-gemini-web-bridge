@@ -279,12 +279,13 @@ async function acquire(){
       await safeHandOffAndGate("verification","Google verification required",{sorryTabCount})
     }
     const target=new URL(base).pathname+(args.id?"/"+args.id:"")
-    // Healthy tabs first, then exact conversation match, then agent-owned ahead of user-owned.
+    const tabNum=l=>{const m=/(\d+)$/.exec(String(l||""));return m?Number(m[1]):0}
+    // Healthy tabs first, then exact conversation match, then agent-owned ahead of user-owned, then newer tab label.
     const tabRank=t=>{
       const tkey=`${entry.id}:${t.label}`
       return (hung[tkey]?4:0)+(new URL(t.url).pathname===target?0:2)+(t.openedBy==="unknown"?1:0)
     }
-    tabs.sort((a,b)=>tabRank(a)-tabRank(b))
+    tabs.sort((a,b)=>tabRank(a)-tabRank(b) || tabNum(b.label)-tabNum(a.label))
     const blocked={}
     const draftTabs=[]
     const ghostTabs=[]
@@ -853,7 +854,7 @@ async function open(id) {
     const path="__BASE_PATH__"+(id?"/"+id:"")
     const selector='a[href="'+path+'"],a[href^="'+path+'?"]'
     await dismissWellbeingDialog()
-    if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true)
+    if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true,selector)
     await p.snapshot()
     check(await p.evaluate(sel=>{
       const el=document.querySelector(sel)
@@ -872,7 +873,7 @@ async function open(id) {
         const now=await state(null)
         if(now.id===id){navigated=true;break}
         check(canLeave(now),"Page changed")
-        if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true)
+        if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true,selector)
         check(await p.evaluate(sel=>!!document.querySelector(sel),selector),"Chat not found in sidebar")
       }
       await dismissWellbeingDialog()
@@ -889,7 +890,7 @@ async function open(id) {
         if(/intercepts pointer events|timed out|not clickable/i.test(e.message)){
           lastClickErr=e
           if(attempt<2){await pause(600);continue}
-          throw Error(/intercepts pointer events/i.test(e.message)?"Sidebar link obstructed":"Sidebar navigation timed out")
+          break
         }
         throw e
       }
@@ -901,17 +902,25 @@ async function open(id) {
         if(!/timed out/i.test(e.message)) throw e
       }
     }
+    let reloadedNav=false
+    if(!navigated && !submitting && handle?.openedBy==="agent" && !(lastClickErr && /intercepts pointer events/i.test(lastClickErr.message))){
+      await reloadTab(p,id?base+"/"+id:base,"sidebar_nav_timeout_reload",{targetId:id||"",error:lastClickErr?.message||"Sidebar navigation timed out"})
+      navigated=true
+      reloadedNav=true
+    }
     check(navigated,lastClickErr && /intercepts pointer events/i.test(lastClickErr.message)?"Sidebar link obstructed":"Sidebar navigation timed out")
-    try {
-      await p.waitForFunction(({path,prev,id})=>{
-        const last=[...document.querySelectorAll(".conversation-container")].at(-1)
-        return location.pathname===path && (id ? !!last?.id && ![...document.querySelectorAll(".conversation-container")].some(c=>prev.includes(c.id)) : !last && !!document.querySelector(".gem-segmented-button-action"))
-      },{path,prev,id},{timeout:25000})
-    } catch(e) {
-      if(!submitting && (isHungError(e) || /timed out/i.test(e.message))){
-        await reloadTab(p,id?base+"/"+id:base,"spa_nav_timeout_reload",{targetId:id||"",error:e.message})
-      } else {
-        throw e
+    if(!reloadedNav){
+      try {
+        await p.waitForFunction(({path,prev,id})=>{
+          const last=[...document.querySelectorAll(".conversation-container")].at(-1)
+          return location.pathname===path && (id ? !!last?.id && ![...document.querySelectorAll(".conversation-container")].some(c=>prev.includes(c.id)) : !last && !!document.querySelector(".gem-segmented-button-action"))
+        },{path,prev,id},{timeout:25000})
+      } catch(e) {
+        if(!submitting && (isHungError(e) || /timed out/i.test(e.message))){
+          await reloadTab(p,id?base+"/"+id:base,"spa_nav_timeout_reload",{targetId:id||"",error:e.message})
+        } else {
+          throw e
+        }
       }
     }
   }else{
@@ -1568,8 +1577,9 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName="",beforeClick=n
 }
 // Wheel input belongs to the intended panel only. A hidden panel or a stalled
 // wheel falls back to scrolling the same container without moving the document.
-async function expand(sidebar){
+async function expand(sidebar,stopSelector=null){
   const selector=sidebar?'a[href^="__BASE_PATH__/"]':'.conversation-container'
+  const foundTarget=async()=>!!stopSelector && await p.evaluate(sel=>!!document.querySelector(sel),stopSelector)
   const inspect=(fallback=false)=>p.evaluate(({selector,sidebar,fallback})=>{
     const nodes=document.querySelectorAll(selector)
     for(let box=nodes[0]?.parentElement;box && box!==document.body;box=box.parentElement){
@@ -1584,6 +1594,7 @@ async function expand(sidebar){
     return null
   },{selector,sidebar,fallback})
   for(let i=0;i<60;i++){
+    if(await foundTarget()) return
     const start=await inspect()
     if(!start) return
     let now=start
@@ -1593,19 +1604,25 @@ async function expand(sidebar){
         const distance=Math.min(850,Math.ceil(now.remaining))
         await p.mouse.wheel(0,sidebar?distance:-distance,{label:"加载更多历史记录"})
         await pause(100)
+        if(await foundTarget()) return
         now=await inspect()
       }
     }
     if(!now) return
-    if(now.count>start.count) continue
+    if(now.count>start.count){
+      if(await foundTarget()) return
+      continue
+    }
     if(now.remaining>4) await inspect(true)
     try{
-      await p.waitForFunction(({selector,count})=>document.querySelectorAll(selector).length>count,
-        {selector,count:start.count},{timeout:2500})
+      await p.waitForFunction(({selector,count,stopSelector})=>
+        (stopSelector && !!document.querySelector(stopSelector)) || document.querySelectorAll(selector).length>count,
+        {selector,count:start.count,stopSelector},{timeout:2500})
     }catch(e){
       if(!/timed out/.test(e.message)) throw e
       return
     }
+    if(await foundTarget()) return
   }
 }
 async function list(){
@@ -2508,15 +2525,17 @@ async function scanSidebar(){
   handle={spaceId:entry.id}
   const allTabs=await task.tabs()
   const sorryTabCount=allTabs.filter(t=>SORRY_URL_RE.test(String(t.url||""))).length
+  const tabNum=l=>{const m=/(\d+)$/.exec(String(l||""));return m?Number(m[1]):0}
   const tabs=allTabs.filter(t=>t.label && t.url.startsWith(base) &&
     /^__BASE_PATH_RE__(?:\/[a-zA-Z0-9_-]+)?$/.test(new URL(t.url).pathname))
     .filter(t=>!hung[`${entry.id}:${t.label}`])
-    .sort((a,b)=>(a.openedBy==="unknown"?1:0)-(b.openedBy==="unknown"?1:0))
+    .sort((a,b)=>(a.openedBy==="unknown"?1:0)-(b.openedBy==="unknown"?1:0) || tabNum(b.label)-tabNum(a.label))
   if(!tabs.length && sorryTabCount>0){
     await safeHandOffAndGate("verification","Google verification required",{sorryTabCount})
   }
   const tracked=Array.isArray(args.trackedCids)?args.trackedCids:null
   let lastErr="No healthy Gemini tab for sidebar scan"
+  let best=null
   for(const t of tabs){
     p=t.page
     const tkey=`${entry.id}:${t.label}`
@@ -2638,21 +2657,43 @@ async function scanSidebar(){
       lastErr="Sidebar not ready"
       continue
     }
-    handle.label=t.label
-    handle.openedBy=t.openedBy
-    return {
-      status:"ok",
-      accountVerified:true,
-      sidebarReady:true,
-      sidebarLoading:!!raw.sidebarLoading,
-      totalItems:raw.totalItems||0,
-      visibleItems:raw.visibleItems||0,
+    const matchedCount=Object.keys(raw.items||{}).length
+    const cand={
+      t,
+      matchedCount,
       hasAnyBadge:!!raw.hasAnyBadge,
-      activeCid:raw.activeCid||"",
-      sorryTabCount,
-      items:raw.items||{},
-      diagnostic:{...stats,reason:"scanned",scannedTab:t.label}
+      agentOwned:t.openedBy!=="unknown",
+      num:tabNum(t.label),
+      result:{
+        status:"ok",
+        accountVerified:true,
+        sidebarReady:true,
+        sidebarLoading:!!raw.sidebarLoading,
+        totalItems:raw.totalItems||0,
+        visibleItems:raw.visibleItems||0,
+        hasAnyBadge:!!raw.hasAnyBadge,
+        activeCid:raw.activeCid||"",
+        sorryTabCount,
+        items:raw.items||{},
+        diagnostic:{...stats,reason:"scanned",scannedTab:t.label}
+      }
     }
+    if(!best ||
+      cand.matchedCount>best.matchedCount ||
+      (cand.matchedCount===best.matchedCount && Number(cand.hasAnyBadge)>Number(best.hasAnyBadge)) ||
+      (cand.matchedCount===best.matchedCount && cand.hasAnyBadge===best.hasAnyBadge && Number(cand.agentOwned)>Number(best.agentOwned)) ||
+      (cand.matchedCount===best.matchedCount && cand.hasAnyBadge===best.hasAnyBadge && cand.agentOwned===best.agentOwned && cand.num>best.num)){
+      best=cand
+    }
+    // Without trackedCids (or once a tab already covers every tracked conversation), return immediately.
+    if(!tracked || tracked.length===0 || matchedCount>=tracked.length){
+      break
+    }
+  }
+  if(best){
+    handle.label=best.t.label
+    handle.openedBy=best.t.openedBy
+    return best.result
   }
   diagnostic={...stats,reason:"no_healthy_tab",sorryTabCount}
   return {status:"failed",error:lastErr,sidebarReady:false,sorryTabCount,diagnostic}
