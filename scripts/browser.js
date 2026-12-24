@@ -2300,8 +2300,8 @@ async function tryAutoApproveSafe(s,turn){
     cur=await state(s.id)
     const latest=cur.turns.at(-1)
     const prev=cur.turns.length>=2 ? cur.turns.at(-2) : null
-    if(latest && prev && prev.turn===turn && prev.resolvedConfCard && latest.turn!==turn && /^(?:允许|Allow)$/i.test(String(latest.prompt||"").trim())){
-      return {id:cur.id,url:cur.url,status:"generating",mode:cur.task?"任务":"对话",model:cur.model,turn:latest.turn,
+    if(latest && latest.turn && latest.turn.trim() && prev && prev.turn===turn && prev.resolvedConfCard && latest.turn!==turn && /^(?:允许|Allow)$/i.test(String(latest.prompt||"").trim())){
+      return {id:cur.id,url:cur.url,status:"generating",mode:cur.task?"任务":"对话",model:cur.model,turn:latest.turn.trim(),
         approved:true,adoptedTurn:true,previousTurn:turn,cardHash}
     }
     if(latest && latest.turn===turn && !latest.activeConfCard && (latest.resolvedConfCard || cur.status==="generating")){
@@ -2309,7 +2309,7 @@ async function tryAutoApproveSafe(s,turn){
     }
   }
   const latest=cur.turns.at(-1)
-  if(latest && latest.turn===turn && !latest.activeConfCard){
+  if(latest && ((latest.turn===turn && !latest.activeConfCard) || (!latest.turn && cur.turns.at(-2)?.turn===turn))){
     return {id:cur.id,url:cur.url,status:"generating",mode:cur.task?"任务":"对话",model:cur.model,turn,
       approved:true,awaitingApproveTurn:true,previousTurn:turn,cardHash}
   }
@@ -2361,8 +2361,12 @@ async function run(){
     const latest=s.turns.at(-1)
     const prev=s.turns.length>=2 ? s.turns.at(-2) : null
     if(latest && prev && prev.turn===turn && prev.resolvedConfCard && /^(?:允许|Allow)$/i.test(String(latest.prompt||"").trim())){
-      return {id:s.id,url:s.url,status:"generating",mode:s.task?"任务":"对话",model:s.model,turn:latest.turn,
-        adoptedTurn:true,previousTurn:turn}
+      if(latest.turn && latest.turn.trim()){
+        return {id:s.id,url:s.url,status:"generating",mode:s.task?"任务":"对话",model:s.model,turn:latest.turn.trim(),
+          adoptedTurn:true,previousTurn:turn}
+      }
+      return {id:s.id,url:s.url,status:"generating",mode:s.task?"任务":"对话",model:s.model,turn,
+        awaitingApproveTurn:true,previousTurn:turn}
     }
   }
   const end=Date.now()+args.wait*1000

@@ -792,7 +792,9 @@ def record_approval_advance(job,cid,old_turn,res,now_obs):
     adopted=bool(res.get("adoptedTurn"))
     awaiting=bool(res.get("awaitingApproveTurn"))
     card_hash=str(res.get("cardHash") or "").strip()
-    new_turn=res.get("turn") if (adopted and isinstance(res.get("turn"),str) and res.get("turn").strip()) else old_turn
+    raw_turn=res.get("turn")
+    actually_adopted=bool(adopted and isinstance(raw_turn,str) and raw_turn.strip() and raw_turn.strip()!=old_turn)
+    new_turn=raw_turn.strip() if actually_adopted else old_turn
     with tx():
         cur=db.execute("SELECT status,cid,turn,auto_approvals,awaiting_approve_turn,approved_cards FROM jobs WHERE job=?",(job,)).fetchone()
         if not cur or cur["status"]!="generating" or cur["cid"]!=cid or cur["turn"]!=old_turn:
@@ -806,7 +808,7 @@ def record_approval_advance(job,cid,old_turn,res,now_obs):
         if card_hash and card_hash not in cards:
             cards.append(card_hash)
         next_count=cur_count+inc
-        next_await=0 if adopted else (1 if (awaiting or approved) else int(cur["awaiting_approve_turn"] or 0))
+        next_await=0 if actually_adopted else (1 if (awaiting or approved or adopted) else int(cur["awaiting_approve_turn"] or 0))
         db.execute(
             "UPDATE jobs SET turn=?,auto_approvals=?,awaiting_approve_turn=?,approved_cards=?,polled_at=?,retry_after=?,idle_first_seen_gen=NULL,transient_streak=0,updated=? WHERE job=? AND status='generating' AND cid=? AND turn=? AND COALESCE(auto_approvals,0)<=?",
             (new_turn,next_count,next_await,json.dumps(cards) if cards else None,now_obs,now_obs+15,now_obs,job,cid,old_turn,AUTO_APPROVE_MAX-inc),
@@ -1925,7 +1927,7 @@ def main():
                         # A file of its own: held-space belongs to whoever holds page.lock right now.
                         (ROOT/f"release-space-{space}").touch()
                 elif row["status"] in ("paused","needs_input"):
-                    was_needs=row["status"]=="needs_input"
+                    was_needs=row["status"]=="needs_input" or (row["auto_approvals"] or 0)>0
                     change(a.job,"generating",result=None)
                     if was_needs:
                         db.execute("UPDATE jobs SET awaiting_approve_turn=1,retry_after=NULL WHERE job=?",(a.job,))

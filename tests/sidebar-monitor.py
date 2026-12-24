@@ -328,6 +328,9 @@ def test_auto_approve_safe_config_and_turn_advance():
     # Streaming APPROVED callback followed by final adoptedTurn with same cardHash counts ONCE (never double-counts!).
     ok2 = g.record_approval_advance("aa1", "caa1", "t2", {"approved": True, "awaitingApproveTurn": True, "turn": "t2", "cardHash": "h2"}, now + 5)
     assert ok2 is True and g.get("aa1")["auto_approvals"] == 2 and g.get("aa1")["awaiting_approve_turn"] == 1
+    # Empty turn in adoptedTurn must NEVER clear awaiting_approve_turn (regression for paused Latest turn changed)!
+    ok_empty = g.record_approval_advance("aa1", "caa1", "t2", {"approved": True, "adoptedTurn": True, "turn": "", "cardHash": "h2"}, now + 7)
+    assert ok_empty is True and g.get("aa1")["turn"] == "t2" and g.get("aa1")["auto_approvals"] == 2 and g.get("aa1")["awaiting_approve_turn"] == 1
     ok3 = g.record_approval_advance("aa1", "caa1", "t2", {"approved": True, "adoptedTurn": True, "turn": "t3", "cardHash": "h2"}, now + 10)
     assert ok3 is True and g.get("aa1")["turn"] == "t3" and g.get("aa1")["auto_approvals"] == 2 and g.get("aa1")["awaiting_approve_turn"] == 0
     # Approvals succeed up to AUTO_APPROVE_MAX, and next approval is REJECTED by SQL cap!

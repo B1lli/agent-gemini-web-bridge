@@ -1190,9 +1190,9 @@ async function autoApproveSafeSuite(){
   const cid="abc12345"
   const mkBtn=(text,disabled=false,onClick=null)=>({innerText:text,disabled,getClientRects:()=>[1],click(){if(onClick)onClick()}})
   let jobSeq=0
-  const runCase=async({cardText,codeText=null,extraBtn=null,expandTo=null,autoApproveSafe=true,adoptApprovedTurn=false,alreadyAdopted=false,alreadyResolved=false,unrelatedFollowup=false,approvedCardHashes=[],jobId=null,autoApproveMax=3})=>{
+  const runCase=async({cardText,codeText=null,extraBtn=null,expandTo=null,autoApproveSafe=true,adoptApprovedTurn=false,alreadyAdopted=false,alreadyResolved=false,unrelatedFollowup=false,approvedCardHashes=[],jobId=null,autoApproveMax=3,emptyTurnPolls=0})=>{
     const jid=jobId||`aa-job-${++jobSeq}`
-    let approvedClicks=0,expanded=false
+    let approvedClicks=0,expanded=false,c2Reads=0
     const allowBtn=mkBtn("允许",alreadyResolved,()=>{approvedClicks++;allowBtn.disabled=true;denyBtn.disabled=true})
     const denyBtn=mkBtn("不允许",alreadyResolved)
     const expBtn=expandTo?mkBtn("展开文字",false,()=>{expanded=true}):null
@@ -1218,7 +1218,7 @@ async function autoApproveSafeSuite(){
       querySelectorAll:sel=>sel==="model-response message-content"?(alreadyResolved?[]:[{innerText:"Confirm?",getClientRects:()=>[1]}]):[]
     }
     const c2={
-      id:"t2",
+      get id(){ c2Reads++; return (emptyTurnPolls>0 && c2Reads<=emptyTurnPolls) ? "" : "t2" },
       querySelector:sel=>{
         if(sel==="model-response") return {querySelectorAll:()=>[],querySelector:()=>null}
         if(sel==="user-query .query-text") return {children:[{tagName:"P",classList:{contains:()=>false},textContent:unrelatedFollowup?"别的指令":"允许"}]}
@@ -1284,7 +1284,12 @@ async function autoApproveSafeSuite(){
   assert.equal(adUnres.out.error,"Latest turn changed, use read")
   const ad2=await runCase({cardText:safeCard,autoApproveSafe:false,adoptApprovedTurn:true,alreadyResolved:true,unrelatedFollowup:true})
   assert.equal(ad2.out.error,"Latest turn changed, use read")
-  console.log("PASS Remy auto-approve: unconditional cloud-sandbox Allow, opt-out guard, atomic dedup/cap & adoptApprovedTurn")
+  // 4. Empty-ID "允许" container right after click waits for real non-empty turn ID (never returns adoptedTurn with turn="")!
+  const delayedId=await runCase({cardText:safeCard,autoApproveSafe:true,emptyTurnPolls:3})
+  assert.deepEqual([delayedId.approvedClicks,delayedId.out.approved,delayedId.out.adoptedTurn,delayedId.out.turn],[1,true,true,"t2"])
+  const alwaysEmpty=await runCase({cardText:safeCard,autoApproveSafe:true,emptyTurnPolls:99})
+  assert.deepEqual([alwaysEmpty.approvedClicks,alwaysEmpty.out.approved,alwaysEmpty.out.adoptedTurn,alwaysEmpty.out.awaitingApproveTurn,alwaysEmpty.out.turn],[1,true,undefined,true,"t1"])
+  console.log("PASS Remy auto-approve: unconditional cloud-sandbox Allow, opt-out guard, atomic dedup/cap, empty-turn guard & adoptApprovedTurn")
 }
 await autoApproveSafeSuite()
 
