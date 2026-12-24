@@ -241,7 +241,16 @@ def test_sidebar_state_machine_loading_deadline_and_fairness():
     insert(g, "miss_old", "cmo", sent_at=now - 500, polled_at=now - 400)
     pick = g._select_monitor_candidate(snap_gen11, now + 1)
     assert pick is not None and pick[3] == "miss_old" and pick[0] == -1, pick
-    print("PASS sidebar state machine: grace, running skip, tiers, 2-gen idle, loading deadline, tier=-1 preemption")
+    # Stale snapshot must NOT clear idle_first_seen_gen, and newly-sent unpolled jobs must NOT starve older overdue jobs.
+    g.db.execute("DELETE FROM jobs")
+    stale_snap = dict(snap_gen11, captured_at=now - g.SIDEBAR_MAX_AGE - 10)
+    insert(g, "idle_keep", "cidle_keep", created=now - 1800, sent_at=now - 1800, polled_at=now - 260, idle_first_seen_gen=10)
+    insert(g, "brand_new", "cbrand_new", created=now - 20, sent_at=now - 20, polled_at=None)
+    dec_stale = g.monitor_decision(g.get("idle_keep"), stale_snap, now)
+    assert dec_stale[4] is False, f"stale snapshot must not clear idle_first_seen_gen: {dec_stale}"
+    pick_stale = g._select_monitor_candidate(stale_snap, now, only_live_other=None, persist_idle=False)
+    assert pick_stale is not None and pick_stale[3] == "idle_keep", f"expected overdue idle_keep ahead of brand_new, got {pick_stale}"
+    print("PASS sidebar state machine: grace, running skip, tiers, 2-gen idle, loading deadline, tier=-1 preemption, stale-preserve & last_obs fairness")
 
 
 def test_gates_recovery_and_watchdog():

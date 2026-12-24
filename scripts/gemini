@@ -1241,7 +1241,8 @@ def monitor_decision(row,snap,now):
             return (True,3,"missing_fallback_probe",None,idle_gen is not None)
         return (False,None,"missing_wait",None,idle_gen is not None)
     due=poll_due(row,now)
-    return (due,3,"fallback_poll" if due else "fallback_wait",None,idle_gen is not None)
+    # A transiently stale sidebar snapshot must NOT wipe idle_first_seen_gen (prevents 2-gen debounce reset).
+    return (due,3,"fallback_poll" if due else "fallback_wait",None,False)
 
 def _select_monitor_candidate(snap,now,only_live_other=None,persist_idle=False):
     if read_monitor_gate():
@@ -1265,7 +1266,7 @@ def _select_monitor_candidate(snap,now,only_live_other=None,persist_idle=False):
             last_obs=r["polled_at"] if r["polled_at"] is not None else (r["sent_at"] or r["created"])
             if now-last_obs>=POLL_AGE_MAX_GAP*2:
                 tier=-1
-            eligible.append((tier,r["polled_at"] or 0.0,r["seq"],r["job"],reason))
+            eligible.append((tier,last_obs,r["seq"],r["job"],reason))
     if not eligible:
         return None
     eligible.sort()
