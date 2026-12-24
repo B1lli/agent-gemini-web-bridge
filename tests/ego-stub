@@ -11,6 +11,9 @@ def log(event):
         print(time.time(),event,key,cid,file=f)
 def out(**kw):
     print('RESULT '+json.dumps(kw),flush=True)
+if a['action']=='scan_sidebar':
+    out(status='failed',error='No healthy Gemini tab for sidebar scan',sidebarReady=False)
+    sys.exit()
 if a['action']=='send':
     key=a['message']
     cid=a['id'] or 'id'+key

@@ -16,6 +16,8 @@ def cloud(fn):
         r=fn(d); f.write_text(json.dumps(d)); return r
 def log(*x):
     with (H/'events').open('a') as f: print(time.time(),*x,file=f)
+if a['action']=='scan_sidebar':
+    out(status='failed',error='No healthy Gemini tab for sidebar scan',sidebarReady=False); sys.exit()
 if a['action']=='send':
     msg=a['message']
     assert all(Path(x).read_bytes()==b'PAYLOAD' for x in a.get('attachments') or [])

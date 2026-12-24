@@ -64,15 +64,22 @@ def policy():
     g.on_task_limit(None,now,3)
     assert g.claim("wait1")=="queued" and g.has_pending_send() is False
     g.put("aimd_cooldown_until",now-1); assert g.has_pending_send() and g.claim("wait1")=="sending"
+    # While a send is actively executing, monitoring stands down; once queued, may_poll is pure and global.
+    assert g.may_poll("wait1") is False
+    g.db.execute("UPDATE jobs SET status='queued' WHERE job='wait1'")
     insert(g,"run1",status="generating",created=now,polled_at=now-100); insert(g,"run2",status="generating",created=now,polled_at=now-90)
-    assert not g.may_poll("run2") and g.may_poll("run1") and not g.may_poll("run2") and not g.may_poll("run1")
-    # A stuck task is looked at rarely, so that it cannot hold the page between any two sends.
-    g.db.execute("UPDATE jobs SET created=?,polled_at=? WHERE job='run1'",(now-18000,now-600))
+    # may_poll is pure (never consumes polled_at before a real browser observation succeeds).
+    assert not g.may_poll("run2") and g.may_poll("run1") and g.may_poll("run1")
+    g.mark_polled("run1","","",now-1)
+    assert not g.may_poll("run1") and not g.may_poll("run2")  # Global last_monitor_attempt_at enforces POLL_GAP.
+    # Age backoff is capped at POLL_AGE_MAX_GAP (180s), so a 5h/13h job is never starved for 40m.
+    g.put("last_monitor_attempt_at",now-200)
+    g.db.execute("UPDATE jobs SET created=?,polled_at=? WHERE job='run1'",(now-18000,now-190))
     g.db.execute("UPDATE jobs SET created=?,polled_at=? WHERE job='run2'",(now-300,now-50))
+    assert g.may_poll("run1") and not g.may_poll("run2")
+    g.db.execute("UPDATE jobs SET polled_at=? WHERE job='run1'",(now-100,))
     assert not g.may_poll("run1") and g.may_poll("run2")
-    g.db.execute("UPDATE jobs SET polled_at=? WHERE job='run2'",(now-50,)); g.db.execute("UPDATE jobs SET polled_at=? WHERE job='run1'",(now-1000,))
-    assert g.may_poll("run1")
-    print("PASS cooldown blocks sends not polls; pending sends still admit one stalest poll per gap")
+    print("PASS cooldown blocks sends not polls; may_poll is pure, POLL_GAP is global, age backoff capped at 180s")
 
     # Exact slot boundary: 13 occupied admits one more, 14 does not. Paused jobs count.
     def full(n,**aimd):

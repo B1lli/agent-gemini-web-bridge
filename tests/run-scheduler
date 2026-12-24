@@ -10,11 +10,13 @@ mkdir -p gemini-ego/scripts
 cp "$source_dir/scripts/"* gemini-ego/scripts/ 2>/dev/null || cp "$source_dir/scripts/gemini" "$source_dir/scripts/browser.js" "$source_dir/scripts/cleanup-worker-locks" gemini-ego/scripts/
 cp "$source_dir/tests/"*.py "$source_dir/tests/"*.mjs "$source_dir/tests/cloud-stub" .
 pids=""
-for part in browser policy locks cleanup cloud cap space race; do
+for part in browser policy locks cleanup cloud cap space race sidebar; do
   mkdir -p "home-$part/.local/state/gemini-ego" "home-$part/bin"
   cp cloud-stub "home-$part/bin/ego-browser"
   if test "$part" = browser; then
     HOME="$work/home-$part" node scheduler-browser.mjs gemini-ego/scripts/browser.js > "$part.log" 2>&1 &
+  elif test "$part" = sidebar; then
+    HOME="$work/home-$part" python3 -B sidebar-monitor.py gemini-ego/scripts/gemini > "$part.log" 2>&1 &
   else
     HOME="$work/home-$part" PATH="$work/home-$part/bin:$PATH" python3 -B scheduler.py "$part" > "$part.log" 2>&1 &
   fi

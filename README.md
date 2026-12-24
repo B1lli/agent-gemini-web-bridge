@@ -2,7 +2,8 @@
 
 **Let any local AI agent call Gemini Web directly through your logged-in browser — no API key, no OAuth headaches.**
 
-> **让本机任意 AI Agent（Claude Code / Codex / Antigravity / Cursor / CLI 脚本）直接调用已登录的网页端 Gemini。**
+> **这个是用来让本地 Agent 调用网页端 Gemini 的一个工具。**
+> 让本机任意 AI Agent（Claude Code / Codex / Antigravity / Cursor / CLI 脚本）直接调用已登录的网页端 Gemini。
 > 特别适用于 **本机 Antigravity / Gemini CLI 无法登录、账号风控受限、API 额度耗尽，或需要零额外 API 成本调用 Gemini Ultra / Neon 网页任务模式** 的各类场景。
 
 ---
@@ -22,8 +23,13 @@
 - **Fair Scheduling**: Waiting time, bounded priority and per-project slot share decide who goes next, so no project starves.
 - **Attachments Both Ways**: `--attach <file>` uploads archives and documents; `--download-dir <dir>` or `download <chat>` saves the files that Gemini returns. With `--download-dir`, a task only completes once its file is saved.
 - **Sub-agent Aware**: A task stays `generating` while its sub-agents work. Opening statements are not mistaken for the final answer.
+- **60s Read-Only Sidebar Monitor (Anti-Risk Polling)**: Polls the already-rendered sidebar badges (`running` / `needs_input` / `unread` / `idle`) at most once every ~60s via a shared snapshot (`sidebar-state.json`, `0600`) without clicking into in-flight chats or triggering extra Google requests. Only opens a conversation to harvest when its running badge disappears, and recovers stale/orphan slots safely.
+- **Accurate Confirmation & Modal Handling**:
+  - Detects Gemini Task sandbox confirmation cards (`<remy-confirmation-card-v2>`) with top priority (`needs_input`) and isolates post-decision replies across multi-container turns.
+  - Strictly scoped dismissal of Gemini's `<digital-wellbeing-nudge>` ("Take a break" / "休息一下") overlay without ever touching confirmation cards, consent modals, or reCAPTCHA.
+  - **Opt-In Safe Confirmation Auto-Approval (`autoApproveSafe`, default `false`)**: When explicitly enabled via `config --auto-approve-safe true`, `GEMINI_EGO_AUTO_APPROVE_SAFE=true`, or `config.json`, auto-approves strictly verified zip-only workspace commands inside `/working_dir/c_<cid>` (closed-grammar validator, CAS re-read, atomic lockfile reservation, `AUTO_APPROVE_MAX=3` cap per job, and turn-pointer advance). All non-whitelisted commands fail closed to `needs_input`.
 - **Self-Recovery**: Crashed or hung pages are released or replaced. An unclear send is looked up on its page, never sent twice, and blocks the queue for at most 5 minutes.
-- **Bilingual UI Support**: Works with both English and Chinese Gemini Web interfaces (`Send`/`发送`, `Tasks`/`任务`, `Copy`/`复制`, etc.).
+- **Bilingual UI Support**: Works with both English and Chinese Gemini Web interfaces (`Send`/`发送`, `Tasks`/`任务`, `Copy`/`复制`, `Allow`/`允许`, etc.).
 
 ---
 
@@ -57,7 +63,8 @@ cp ~/.codex/skills/agent-gemini-web-bridge/config.example.json ~/.config/agent-g
   "profileName": "",
   "accountMatch": ["Ultra"],
   "model": "Neon",
-  "requireTaskMode": true
+  "requireTaskMode": true,
+  "autoApproveSafe": false
 }
 ```
 
@@ -69,6 +76,7 @@ cp ~/.codex/skills/agent-gemini-web-bridge/config.example.json ~/.config/agent-g
 | `accountMatch` | `GEMINI_EGO_ACCOUNT_MATCH` | `["Ultra"]` | Required substrings (comma-separated in env) in Gemini's account menu; set `[]` to skip tier/name checks |
 | `model` | `GEMINI_EGO_MODEL` | `Neon` | Target model label to select/verify; set `""` to skip model switching |
 | `requireTaskMode` | `GEMINI_EGO_TASK_MODE` | `true` | Enforce Gemini Task mode (`true`/`false`) |
+| `autoApproveSafe` | `GEMINI_EGO_AUTO_APPROVE_SAFE` | `false` | Opt-in auto-approval for strictly verified zip-only sandbox commands inside `/working_dir/c_<cid>` (fail-closed `false` by default) |
 
 ## Usage
 
@@ -111,8 +119,21 @@ EOF
 Follow-up question...
 EOF
 
-# Adjust max concurrent active jobs (default 9)
+# Adjust max concurrent active jobs (default 9, hard cap 14)
 "$g" config --limit 6
+
+# Opt in / out of strictly safe zip-only sandbox confirmation auto-approval (default false)
+"$g" config --auto-approve-safe true
+
+# Trigger a single read-only sidebar status scan (throttled to ~60s)
+"$g" scan
+
+# Inspect or clear a verification/consent monitor gate after manual browser resolution
+"$g" gate
+"$g" gate --clear --confirmed-resolved
+
+# Resume a paused or needs_input job after user decision / enabling auto-approve
+"$g" resume "$req"
 
 # Resolve a blocked job (uncertain / verification / consent / paused) after manual browser check
 "$g" resolve "$req" --confirmed-inactive

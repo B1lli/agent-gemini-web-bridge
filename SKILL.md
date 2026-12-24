@@ -21,6 +21,7 @@ description: 让本机任意 AI Agent（Claude Code / Codex / Antigravity / Curs
 - `accountMatch` / `GEMINI_EGO_ACCOUNT_MATCH`：账号菜单必含子串列表（如 `["Ultra"]`），用于防发错账号；留空数组仅核验已登录
 - `model` / `GEMINI_EGO_MODEL`：目标模型名称（默认 `Neon`，留空跳过切换）
 - `requireTaskMode` / `GEMINI_EGO_TASK_MODE`：是否强制「任务 / Tasks」模式（默认 `true`）
+- `autoApproveSafe` / `GEMINI_EGO_AUTO_APPROVE_SAFE`：是否自动允许严格限定的沙箱 zip 命令确认卡（默认 `false` 闭环拒放；也可通过 `config --auto-approve-safe true|false` 切换）
 
 ## 基本用法
 
@@ -71,7 +72,9 @@ MESSAGE
 - 子代理仍在运行时保持 generating，开工说明不算答复。带 --download-dir 的任务必须真正下载到附件才算 completed，否则重取 3 次后为 error（deliveryMissing，正文仍在 reply）。可用 download 补取，不要重发。
 - 结果为 error 且含 fetchFailed，表示云端任务已完成、但网页没有显示出正文，属于取件失败。不会自动重发，稍后用 read ID 重新取件即可。
 - queue 展示各项目任务元数据，job 只查本次授权的任务。只有 completed 且回执匹配才交付 reply。任务、待发正文、回执及结果保存在 ~/.local/state/gemini-ego/ 的用户私有 SQLite 库，任务结束后清空待发正文字段和附件暂存（执行期间保留，供平台拒绝后重发）。取消尚未发送的任务用 cancel JOB。
-- 重启中断后用 resume JOB 唤醒队列，已确认发送的任务仅按原会话和轮次观察。paused 先核对原页面，用户接管时等待用户交还控制。uncertain 表示无法确定是否已发送，绝不自动重发。新对话的不明单会先在原页面自动核对（最多 150 秒）：找到对话就继续观察，平台拒绝则回队。查不清时最多阻止新发送 300 秒，之后只占 1 个名额，1 小时后不再占。需要确认时查原 space 和历史，确认原进程停止、没有仍在生成的任务且已取得所需结果后才可用 resolve JOB --confirmed-inactive 解除占位，不会补发。failed 查错误再处理。不要手动修改数据库。
+- **60 秒只读侧边栏监控（防风控）**：后台统一以每约 60 秒一次的纯只读侧边栏扫描（`scan` / `sidebar-state.json`）读取各对话的「运行中 / 待确认 / 未读」徽章，不点开仍在生成的对话、不刷新页面、不增加额外请求；仅在运行标记消失时才进场回收结果与附件，避免僵尸单永久占槽。遇到验证码/授权弹窗会写入全局门禁（`gate` 查看，人工处理后 `gate --clear --confirmed-resolved` 解除）。
+- **沙箱确认卡与弹窗处理**：任务模式弹出 `<remy-confirmation-card-v2>` 确认卡时最高优先级标为 `needs_input`；默认关闭自动点「允许」，仅当显式开启 `autoApproveSafe`（`config --auto-approve-safe true`）时，才对严格白名单校验通过的 `/working_dir/c_<cid>` 内纯 zip 打包命令自动点击「允许」（单任务上限 3 次、原子文件锁去重、自动推进 turn 指针），其余任意命令一律交由用户决定；用户在浏览器处理后可用 `resume JOB` 恢复观察。对于 Gemini 自身的「休息一下 / Take a break」弹窗（`<digital-wellbeing-nudge>`），脚本会做严格匹配后自动点「知道了 / Got it」放行，绝不误触确认卡或真人验证。
+- 重启中断或 `needs_input` 处理后用 `resume JOB` 唤醒队列，已确认发送的任务仅按原会话和轮次观察。paused 先核对原页面，用户接管时等待用户交还控制。uncertain 表示无法确定是否已发送，绝不自动重发。新对话的不明单会先在原页面自动核对（最多 150 秒）：找到对话就继续观察，平台拒绝则回队。查不清时最多阻止新发送 300 秒，之后只占 1 个名额，1 小时后不再占。需要确认时查原 space 和历史，确认原进程停止、没有仍在生成的任务且已取得所需结果后才可用 resolve JOB --confirmed-inactive 解除占位，不会补发。failed 查错误再处理。不要手动修改数据库。
 - Google 真人验证会触发 verification 并暂停新发送。将页面交给用户，完成后检查原页面，确认未发送后用 resolve JOB --confirmed-inactive 关闭该记录。解除后其他已排队的任务可继续，此条未发送的请求需按用户意图另行提交。看到 blockedBy 表明当前任务仍在队列里，勿重复提交。
 
 ## 排查等待空闲页

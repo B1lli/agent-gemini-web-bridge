@@ -1,13 +1,13 @@
 // __NAMES__ are filled in by scripts/gemini from the configuration. Callbacks run in the page
-// and cannot see script constants, so the values are inserted as text.
+// context via p.evaluate/waitForFunction, so they cannot reference module-level variables.
 const base = "__BASE_URL__"
 const profileId = "__PROFILE_ID__"
 const STALE_DRAFT_MS = 20000
 const GHOST_TAB_MS = 30000
-// Gemini answers an accepted message with exactly this sentence when its task quota is full.
-// Anchored to the whole reply so that an answer merely discussing limits never matches.
-// The English form is a guess; only the Chinese one has been observed.
-const TASK_LIMIT_REPLY = /^(?:当前正在运行的任务过多\s*[（(]\s*上限\s*[：:]\s*\d+\s*个\s*[）)]\s*[。.]?\s*请等待部分任务完成后再启动新任务\s*[。.]?|(?:You have |There are )?too many (?:running |active )?tasks(?: running| currently running)?\s*\((?:limit|max(?:imum)?):?\s*\d+\)[^\n]{0,120})$/i
+const HUNG_TAB_TTL = 600000
+const SORRY_URL_RE = /^https:\/\/[^/]+\/sorry(?:\/|$)/i
+// Anchored strictly to the exact Chinese sentence observed in production (unverified English form removed).
+const TASK_LIMIT_REPLY = /^当前正在运行的任务过多\s*[（(]\s*上限\s*[：:]\s*\d+\s*个\s*[）)]\s*[。.]?\s*请等待部分任务完成后再启动新任务\s*[。.]?$/
 const TASK_LIMIT_NOTICE = /任务过多[^\n]{0,12}上限|最多[^\n]{0,6}\d+\s*个[^\n]{0,8}(?:同时)?运行[^\n]{0,6}任务|too many (?:running |active )?tasks/i
 const FETCH_ERROR = "Answer finished but its text could not be read from the page"
 const TASK_LIMIT_ERROR = "Gemini concurrent task limit reached"
@@ -73,7 +73,7 @@ async function availability(){
   const recent=Object.fromEntries(Object.entries(saved.recent||{}).filter(([,v])=>v.at>now-120000))
   const drafts=Object.fromEntries(Object.entries(saved.drafts||{}).filter(([,v])=>v.at>now-600000))
   const stuck=Object.fromEntries(Object.entries(saved.stuck||{}).filter(([,v])=>v.at>now-600000))
-  const hung=Object.fromEntries(Object.entries(saved.hung||{}).filter(([,v])=>v>now-600000))
+  const hung=Object.fromEntries(Object.entries(saved.hung||{}).filter(([,v])=>v>now-HUNG_TAB_TTL))
   let lastPaste=saved.lastPaste && saved.lastPaste.at>now-600000 ? saved.lastPaste : null
   async function save(extra={}){
     const tmp=file+"."+process.pid+".tmp"
@@ -135,11 +135,16 @@ async function availability(){
   }
   return {hung,markHung,recent,record,trackDraft,clearDraftTrack,noteSelfPaste,trackStuck,clearStuckTrack,now}
 }
-async function clearEditor(page){
+async function clearEditor(page,expectedNorm=null){
+  // Ownership invariant + atomic compare-and-delete enforced inside page.evaluate (no racy keyboard fallback).
+  if(handle?.openedBy==="unknown" || expectedNorm===null) return false
+  let deleted=false
   try {
-    await page.evaluate(sel=>{
+    deleted=await page.evaluate(({sel,expected})=>{
       const box=document.querySelector(sel)
-      if(!box) return
+      if(!box) return false
+      const norm=(box.innerText||"").replaceAll("\r\n","\n").replaceAll("\r","\n").replaceAll("\u00a0"," ").trim()
+      if(norm!==expected) return false
       box.focus()
       const range=document.createRange()
       range.selectNodeContents(box)
@@ -148,29 +153,84 @@ async function clearEditor(page){
       selObj.addRange(range)
       document.execCommand("delete")
       box.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"deleteContentBackward"}))
-    },editor)
-  } catch {}
-  try {
-    const rem=await page.evaluate(sel=>(document.querySelector(sel)?.innerText||"").trim(),editor)
-    if(rem && typeof page.keyboard?.press==="function"){
-      await page.click(editor)
-      await page.keyboard.press("ControlOrMeta+a")
-      await page.keyboard.press("Backspace")
-    }
-  } catch {}
+      return true
+    },{sel:editor,expected:expectedNorm})
+  } catch { deleted=false }
+  return !!deleted
 }
 const isHungError = err => /Page\.getFrameTree|renderer is probably hung/i.test(String(err?.message||err||""))
 const isStaleControlError = err => /matched 0 elements|waitForFunction timed out|waitForSelector timed out|page\.click timed out/i.test(String(err?.message||err||""))
-async function waitGeminiReady(targetPage,timeout=30000){
-  const dest=new URL(await targetPage.url())
-  if(dest.pathname.startsWith("/sorry/") || await targetPage.evaluate(()=>!!document.querySelector('iframe[title="reCAPTCHA"]'))){
-    await appendEvent("risk_signal",{signal:"google_verification",url:dest.href})
-    await task.handOff()
-    throw Error("Google verification required")
+async function checkDiskGate(){
+  const fs=await import("node:fs/promises")
+  const file=(await stateDir())+"/monitor-gate.json"
+  let raw
+  try { raw=await fs.readFile(file,"utf8") }
+  catch(e) { if(e && e.code==="ENOENT") return null; return "verification" }
+  try {
+    const data=JSON.parse(raw)
+    if(data && (data.kind==="verification" || data.kind==="consent")) return data.kind
+    return "verification"
+  } catch { return "verification" }
+}
+async function persistDiskGate(gate,source){
+  try {
+    const fs=await import("node:fs/promises")
+    const dir=await stateDir()
+    await fs.mkdir(dir,{recursive:true,mode:0o700})
+    const tmp=dir+"/.monitor-gate."+process.pid+".tmp"
+    const payload=JSON.stringify({kind:gate,id:String(Date.now()),source:source||args.action||"browser",at:Date.now()/1000})
+    await fs.writeFile(tmp,payload,{mode:0o600})
+    await fs.rename(tmp,dir+"/monitor-gate.json")
+  } catch {}
+}
+async function safeHandOffAndGate(gate,reason,extra={}){
+  // Persist gate BEFORE awaiting handOff so watchdog expiry can never erase a detected challenge (P0-3).
+  await persistDiskGate(gate,args.action||"browser")
+  console.log("GATE "+JSON.stringify(gate))
+  try { await appendEvent("risk_signal",{signal:gate,...extra}) } catch {}
+  let handOffOk=false
+  try {
+    if(task && typeof task.handOff==="function"){
+      await Promise.race([
+        Promise.resolve().then(()=>task.handOff()),
+        new Promise((_,rej)=>setTimeout(()=>rej(Error("handOff timeout")),3000))
+      ])
+      handOffOk=true
+    }
+  } catch {}
+  const err=Error(reason)
+  err.gate=gate
+  err.handOffOk=handOffOk
+  throw err
+}
+async function checkPageGate(targetPage,tabLabel=""){
+  const rawUrl=await targetPage.url()
+  let dest
+  try { dest=new URL(rawUrl) } catch { return }
+  const safeUrl=dest.origin+dest.pathname
+  if(dest.pathname.startsWith("/sorry/")){
+    await safeHandOffAndGate("verification","Google verification required",{url:safeUrl,tab:tabLabel})
   }
+  const hit=await targetPage.evaluate(()=>{
+    if(location.pathname.startsWith("/sorry/") || document.querySelector('iframe[title="reCAPTCHA"]')) return "verification"
+    const consent=[...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')]
+      .some(d=>{
+        if(!d.getClientRects().length) return false
+        const txt=String(d.innerText||"")
+        const labels=[...d.querySelectorAll('button,[role=button]')].map(b=>(b.innerText||"").trim())
+        return /将任务交给\s*Gemini/.test(txt) && labels.includes("继续")
+      })
+    return consent?"consent":null
+  })
+  if(hit==="verification") await safeHandOffAndGate("verification","Google verification required",{url:safeUrl,tab:tabLabel})
+  if(hit==="consent") await safeHandOffAndGate("consent","Gemini task consent required",{url:safeUrl,tab:tabLabel})
+}
+async function waitGeminiReady(targetPage,timeout=30000){
+  await checkPageGate(targetPage)
   await targetPage.waitForFunction(()=>__ACCOUNT_MATCH__.every(x=>(document.querySelector('a[gem-open-account-menu]')?.innerText||"").includes(x)) && !!document.querySelector('a[gem-open-account-menu]') && document.querySelector('.ql-editor[role=textbox]') && document.querySelector('[data-test-id=bard-mode-menu-button]'),undefined,{timeout})
 }
 async function reloadTab(targetPage,url,trigger,meta={}){
+  if(handle?.openedBy==="unknown") throw Error("Refusing to reload user-owned tab")
   await appendEvent("tab_auto_refresh",{trigger,url,...meta})
   await targetPage.goto(url,{waitUntil:"domcontentloaded"})
   await waitGeminiReady(targetPage,30000)
@@ -211,23 +271,48 @@ async function acquire(){
     console.log("CLAIMED "+JSON.stringify(entry.id))
     task=await claimTaskSpace(entry.id)
     handle={spaceId:entry.id}
-    const tabs=(await task.tabs()).filter(t=>t.label && t.url.startsWith(base) &&
+    const allTabs=await task.tabs()
+    const sorryTabCount=allTabs.filter(t=>SORRY_URL_RE.test(String(t.url||""))).length
+    const tabs=allTabs.filter(t=>t.label && t.url.startsWith(base) &&
       /^__BASE_PATH_RE__(?:\/[a-zA-Z0-9_-]+)?$/.test(new URL(t.url).pathname))
+    if(!tabs.length && sorryTabCount>0){
+      await safeHandOffAndGate("verification","Google verification required",{sorryTabCount})
+    }
     const target=new URL(base).pathname+(args.id?"/"+args.id:"")
-    tabs.sort((a,b)=>Number(new URL(b.url).pathname===target)-Number(new URL(a.url).pathname===target))
+    // Healthy tabs first, then exact conversation match, then agent-owned ahead of user-owned.
+    const tabRank=t=>{
+      const tkey=`${entry.id}:${t.label}`
+      return (hung[tkey]?4:0)+(new URL(t.url).pathname===target?0:2)+(t.openedBy==="unknown"?1:0)
+    }
+    tabs.sort((a,b)=>tabRank(a)-tabRank(b))
     const blocked={}
     const draftTabs=[]
     const ghostTabs=[]
     const hungTabs=[]
     for(const t of tabs){
       p=t.page
+      handle.label=t.label
+      handle.openedBy=t.openedBy
       const tkey=`${entry.id}:${t.label}`
+      const otherHealthy=tabs.some(x=>x!==t && !hung[`${entry.id}:${x.label}`])
+      // Never spend 15s probing a known-hung user tab when another healthy tab exists in this space.
+      if(hung[tkey] && t.openedBy==="unknown" && otherHealthy){
+        blocked.hung_renderer=(blocked.hung_renderer||0)+1
+        continue
+      }
       let s
       try {
+        await checkPageGate(t.page,t.label)
         s=await state(null)
       } catch(e) {
+        if(e.gate) throw e
         if(isHungError(e) || (e.message==="Gemini account not verified" && e.blankAccount)){
           const reason=isHungError(e)?"hung_renderer":"blank_account"
+          if(reason==="hung_renderer") await markHung(tkey,true)
+          if(t.openedBy==="unknown" && otherHealthy){
+            blocked[reason]=(blocked[reason]||0)+1
+            continue
+          }
           hungTabs.push({t,tkey,reason,error:e.message})
           blocked[reason]=(blocked[reason]||0)+1
           continue
@@ -236,6 +321,10 @@ async function acquire(){
       }
       // Reads work, actions hung a moment ago. A draft in it belongs to the usual draft handling.
       if(hung[tkey] && !s.draft.trim()){
+        if(t.openedBy==="unknown" && otherHealthy){
+          blocked.hung_renderer=(blocked.hung_renderer||0)+1
+          continue
+        }
         hungTabs.push({t,tkey,reason:"hung_renderer",error:"hung in an earlier round",replace:true})
         blocked.hung_renderer=(blocked.hung_renderer||0)+1
         continue
@@ -243,12 +332,14 @@ async function acquire(){
       if(!hung[tkey] && (args.action==="list" || (args.action!=="send" && args.id===s.id) || canLeave(s))){
         await clearDraftTrack(tkey)
         await clearStuckTrack(tkey)
-        await record("selected",entry.id,{...stats,matched:tabs.length})
+        await record("selected",entry.id,{...stats,matched:tabs.length,...(sorryTabCount?{sorryTabCount}:{})})
         handle.label=t.label
+        handle.openedBy=t.openedBy
         existing=true
         return
       }
-      if(s.draft.trim()) draftTabs.push({t,s,tkey})
+      // Never auto-clear drafts or reload user-owned tabs.
+      if(s.draft.trim() && t.openedBy!=="unknown") draftTabs.push({t,s,tkey})
       else if(!s.id && s.busy && t.openedBy!=="unknown") ghostTabs.push({t,s,tkey})
       const why=s.draft.trim()?"draft":s.status
       blocked[why]=(blocked[why]||0)+1
@@ -256,14 +347,17 @@ async function acquire(){
     for(const {t,s,tkey} of draftTabs){
       const info=await trackDraft(tkey,s.draft)
       if(!info.stale) continue
-      await stashDraft(s.draft,info.isAgent?"known_agent_draft":"stale_draft",{spaceId:entry.id,label:t.label,url:s.url})
-      await clearEditor(t.page)
+      const stashed=await stashDraft(s.draft,info.isAgent?"known_agent_draft":"stale_draft",{spaceId:entry.id,label:t.label,url:s.url})
+      if(!stashed) continue
+      handle.openedBy=t.openedBy
+      await clearEditor(t.page,normalize(s.draft))
       p=t.page
       const after=await state(null)
       if(canLeave(after) || (args.action!=="send" && args.id===after.id)){
         await clearDraftTrack(tkey,info.isAgent)
         await record("selected",entry.id,{...stats,matched:tabs.length,recoveredDraft:info.isAgent?"agent":"stale"})
         handle.label=t.label
+        handle.openedBy=t.openedBy
         existing=true
         return
       }
@@ -273,13 +367,16 @@ async function acquire(){
       const info=await trackStuck(tkey,sig)
       if(!info.stale) continue
       p=t.page
+      handle.label=t.label
+      handle.openedBy=t.openedBy
       await appendEvent("ghost_tab_reset",{spaceId:entry.id,tab:t.label,url:s.url,ageMs:info.ageMs})
       await p.goto(base,{waitUntil:"domcontentloaded"})
       await waitGeminiReady(p,30000)
       const reloaded=await state(null)
       if(reloaded.draft.trim()){
-        await stashDraft(reloaded.draft,"ghost_tab_restored_draft",{spaceId:entry.id,label:t.label,url:reloaded.url})
-        await clearEditor(p)
+        const stashed=await stashDraft(reloaded.draft,"ghost_tab_restored_draft",{spaceId:entry.id,label:t.label,url:reloaded.url})
+        if(!stashed) continue
+        await clearEditor(p,normalize(reloaded.draft))
       }
       const after=await state(null)
       if(canLeave(after)){
@@ -287,21 +384,31 @@ async function acquire(){
         await clearDraftTrack(tkey)
         await record("selected",entry.id,{...stats,matched:tabs.length,recoveredGhost:true})
         handle.label=t.label
+        handle.openedBy=t.openedBy
         existing=true
         return
       }
     }
     for(const {t,tkey,reason,error,replace} of hungTabs){
       p=t.page
+      handle.label=t.label
+      handle.openedBy=t.openedBy
       // Counts as a failed round until the page works again, so that other spaces get a turn.
       await record("hung",entry.id,{...stats,matched:tabs.length,blocked})
+      let replacedLabel=t.label
+      let replacedOwner=t.openedBy
       try {
+        if(t.openedBy==="unknown") throw Error("Refusing to reload user-owned tab")
         if(replace && typeof task.newPage==="function") throw Error(error)
         await reloadTab(p,base,reason+"_reload",{spaceId:entry.id,tab:t.label,error})
       } catch(reloadErr) {
-        if(/Google verification required/.test(reloadErr.message) || typeof task.newPage!=="function" || tabs.length>=4) throw replace?Error("No idle Gemini tab"):reloadErr
+        if(reloadErr.gate || /Google verification required|Gemini task consent required/.test(reloadErr.message) || typeof task.newPage!=="function" || tabs.length>=4) throw replace?Error("No idle Gemini tab"):reloadErr
         const np=await task.newPage()
         p=np
+        replacedLabel=np.label||replacedLabel
+        replacedOwner="agent"
+        handle.label=replacedLabel
+        handle.openedBy=replacedOwner
         try { await reloadTab(p,base,reason+"_new_tab",{spaceId:entry.id,tab:t.label,error:reloadErr.message}) }
         catch(e) { try { await np.close?.() } catch {}; throw e }
         // Never close a tab that the user opened: it may hold work that we cannot see.
@@ -309,8 +416,9 @@ async function acquire(){
       }
       const reloaded=await state(null)
       if(reloaded.draft.trim()){
-        await stashDraft(reloaded.draft,reason+"_restored_draft",{spaceId:entry.id,label:t.label,url:reloaded.url})
-        await clearEditor(p)
+        const stashed=await stashDraft(reloaded.draft,reason+"_restored_draft",{spaceId:entry.id,label:replacedLabel,url:reloaded.url})
+        if(!stashed) continue
+        await clearEditor(p,normalize(reloaded.draft))
       }
       const after=await state(null)
       if(canLeave(after) || (args.action!=="send" && args.id===after.id)){
@@ -318,12 +426,13 @@ async function acquire(){
         await clearStuckTrack(tkey)
         await clearDraftTrack(tkey)
         await record("selected",entry.id,{...stats,matched:tabs.length,recoveredRefresh:reason})
-        handle.label=t.label
+        handle.label=replacedLabel
+        handle.openedBy=replacedOwner
         existing=true
         return
       }
     }
-    await record(tabs.length?"not_idle":"no_matching_tab",entry.id,{...stats,matched:tabs.length,blocked})
+    await record(tabs.length?"not_idle":"no_matching_tab",entry.id,{...stats,matched:tabs.length,blocked,...(sorryTabCount?{sorryTabCount}:{})})
     await appendEvent("acquire_blocked",{reason:tabs.length?"not_idle":"no_matching_tab",spaceId:entry.id,matched:tabs.length,blocked})
     throw Error("No idle Gemini tab")
   }
@@ -377,7 +486,7 @@ function groupTurns(rawTurns){
   for(const t of rawTurns){
     const hasPrompt=!!String(t.prompt||"").trim()
     const prev=groups.at(-1)
-    if(!hasPrompt && prev && prev._hasPrompt){
+    if(!hasPrompt && prev && (prev._hasPrompt || prev._items.some(x=>x.activeConfCard || x.resolvedConfCard || x.hasPostDecision))){
       prev._items.push(t)
       prev.containerIds.push(t.turn)
     }else{
@@ -388,19 +497,42 @@ function groupTurns(rawTurns){
     if(g._items.length===1) return g._items[0]
     const head=g._items[0]
     const tail=g._items.at(-1)
-    const lastWithAns=[...g._items].reverse().find(x=>x.answer)
-    const mergedArtifacts=g._items.flatMap(x=>Array.isArray(x.artifacts)?x.artifacts:[])
+    const hasAnswer=x=>String(x?.answer||"").trim().length>0
+    const lastDecIdx=g._items.reduce((idx,x,i)=>(x.resolvedConfCard || x.hasPostDecision)?i:idx,-1)
+    let lastDecisionIdx=0,hasPostDecision=false,postDecisionProgress
+    if(lastDecIdx>=0){
+      lastDecisionIdx=lastDecIdx
+      hasPostDecision=!!g._items[lastDecIdx].hasPostDecision ||
+        g._items.slice(lastDecIdx+1).some(x=>hasAnswer(x) || (Array.isArray(x.artifacts) && x.artifacts.length) || !!x.hasJsonViewer)
+      if(hasPostDecision){
+        postDecisionProgress=[...g._items.slice(lastDecIdx)].reverse().find(x=>x.pill)?.pill || ""
+      }
+    }
+    const activeSlice=g._items.slice(lastDecisionIdx)
+    const activeContainerIds=activeSlice.map(x=>x.turn).filter(Boolean)
+    const lastWithAns=[...activeSlice].reverse().find(hasAnswer)
+    const mergedArtifacts=activeSlice.flatMap(x=>Array.isArray(x.artifacts)?x.artifacts:[])
+    const activeConfCard=g._items.some(x=>x.activeConfCard)
+    const resolvedConfCard=!activeConfCard && lastDecIdx>=0 && !hasPostDecision
+    const resolvedCardCount=activeSlice.reduce((n,x)=>n+(x.resolvedCardCount||0),0)
+    const resolvedSig=activeSlice.map(x=>x.resolvedSig||"").filter(Boolean).join("||")
     if(tail.error){
       return {
         turn:head.turn,prompt:head.prompt,promptLines:head.promptLines,
         answer:tail.answer||"",done:false,error:tail.error,
-        hasJsonViewer:g._items.some(x=>x.hasJsonViewer),
+        hasJsonViewer:activeSlice.some(x=>x.hasJsonViewer),
+        ...(activeConfCard?{activeConfCard:true}:{}),
+        ...(resolvedConfCard?{resolvedConfCard:true}:{}),
+        ...(resolvedCardCount?{resolvedCardCount}:{}),
+        ...(resolvedSig?{resolvedSig}:{}),
         ...(mergedArtifacts.length?{artifacts:mergedArtifacts}:{}),
-        containerIds:g.containerIds
+        ...(hasPostDecision?{hasPostDecision:true,postDecisionProgress}:{}),
+        containerIds:g.containerIds,
+        activeContainerIds
       }
     }
     const done=!!tail.done
-    const chosen=tail.answer ? tail : (done && lastWithAns ? lastWithAns : lastWithAns || tail)
+    const chosen=hasAnswer(tail) ? tail : (done && lastWithAns ? lastWithAns : lastWithAns || tail)
     return {
       turn:head.turn,
       prompt:head.prompt,
@@ -408,14 +540,20 @@ function groupTurns(rawTurns){
       answer:chosen?.answer || "",
       done,
       // An interim note may follow while agents above still work. A blank last container is not an answer.
-      busySpin:!!tail.busySpin || g._items.some(x=>x.agents && x.busySpin),
+      busySpin:!!tail.busySpin || activeSlice.some(x=>hasPostDecision ? x.busySpin : (x.agents && x.busySpin)),
       ...(chosen?.unread?{unread:true}:{}),
-      ...(g._items.some(x=>x.filePending)?{filePending:true}:{}),
-      ...(tail.agents || (g._items.some(x=>x.agents) && !tail.answer && !tail.artifacts?.length)?{agents:true}:{}),
+      ...(activeSlice.some(x=>x.filePending)?{filePending:true}:{}),
+      ...(tail.agents || (activeSlice.some(x=>x.agents) && !tail.answer && !tail.artifacts?.length)?{agents:true}:{}),
+      ...(activeConfCard?{activeConfCard:true}:{}),
+      ...(resolvedConfCard?{resolvedConfCard:true}:{}),
+      ...(resolvedCardCount?{resolvedCardCount}:{}),
+      ...(resolvedSig?{resolvedSig}:{}),
+      ...(hasPostDecision?{hasPostDecision:true,postDecisionProgress}:{}),
       error:"",
-      hasJsonViewer:!!chosen?.hasJsonViewer || g._items.some(x=>x.hasJsonViewer),
+      hasJsonViewer:!!chosen?.hasJsonViewer || activeSlice.some(x=>x.hasJsonViewer),
       ...(mergedArtifacts.length?{artifacts:mergedArtifacts}:{}),
-      containerIds:g.containerIds
+      containerIds:g.containerIds,
+      activeContainerIds
     }
   })
 }
@@ -451,24 +589,34 @@ async function state(id) {
       const response=el.querySelector('model-response')
       const qRoot=el.querySelector('user-query .query-text')
       const promptLines=qRoot ? extractLines(qRoot,true) : [...el.querySelectorAll('user-query .query-text-line')].map(x=>x.textContent).map(text=>({kind:"p",text}))
-      const treePre=response ? [...response.querySelectorAll('json-yaml-tree-view pre')].map(n=>(n.textContent || "").trim()).filter(Boolean).sort((a,b)=>b.length-a.length)[0] || "" : ""
-      const segBtns=response ? [...response.querySelectorAll('.gem-segmented-button-action')].filter(b=>isVisible(b)) : []
+      const isConfAction=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+      const confCards=response ? [...response.querySelectorAll('remy-confirmation-card-v2')].filter(c=>isVisible(c) || [...c.querySelectorAll('button')].some(isConfAction)) : []
+      const activeConfCard=confCards.some(c=>[...c.querySelectorAll('button')].some(b=>isConfAction(b) && !b.disabled))
+      const resolvedCards=confCards.filter(c=>{
+        const btns=[...c.querySelectorAll('button')].filter(isConfAction)
+        return btns.length>0 && btns.every(b=>b.disabled)
+      })
+      const lastResolvedConf=!activeConfCard ? (resolvedCards.at(-1) || null) : null
+      const isAfter=(a,b)=>typeof a.compareDocumentPosition==="function" ? !!((a.compareDocumentPosition(b)&4) && !a.contains(b)) : false
+      const afterResolved=n=>!lastResolvedConf || isAfter(lastResolvedConf,n)
+      const treePre=response ? [...response.querySelectorAll('json-yaml-tree-view pre')].filter(afterResolved).map(n=>(n.textContent || "").trim()).filter(Boolean).sort((a,b)=>b.length-a.length)[0] || "" : ""
+      const segBtns=response ? [...response.querySelectorAll('.gem-segmented-button-action')].filter(b=>isVisible(b) && afterResolved(b)) : []
       const hasTree=segBtns.some(b=>/^Tree$/i.test((b.innerText || "").trim()))
       const codeBtn=hasTree ? segBtns.find(b=>/^(代码|Code)$/i.test((b.innerText || "").trim())) : null
       let codeText=treePre
       if(!codeText && codeBtn && codeBtn.getAttribute("aria-pressed")==="true"){
         let box=codeBtn.parentElement
         while(box && box!==response){
-          const pres=[...box.querySelectorAll('pre')].filter(n=>isVisible(n)).sort((a,b)=>(b.innerText || "").length-(a.innerText || "").length)
+          const pres=[...box.querySelectorAll('pre')].filter(n=>isVisible(n) && afterResolved(n)).sort((a,b)=>(b.innerText || "").length-(a.innerText || "").length)
           if(pres.length){ codeText=pres[0].innerText.trim(); break }
           box=box.parentElement
         }
       }
-      const baseAnswer=[...el.querySelectorAll('model-response message-content')].filter(x=>x.getClientRects().length).map(x=>x.innerText.trim()).join("\n\n")
+      const baseAnswer=[...el.querySelectorAll('model-response message-content')].filter(x=>x.getClientRects().length && afterResolved(x)).map(x=>(x.innerText || "").trim()).filter(Boolean).join("\n\n")
       // Right after a chat opens, a code block is only a skeleton card with its language label,
       // and its source sits in a hidden <pre> next to it. Judge by structure, never by wording:
       // a block counts as rendered once it has the tree view or a visible <pre> with text.
-      const waiting=response ? [...response.querySelectorAll('message-content code-block')].filter(b=>isVisible(b) &&
+      const waiting=response ? [...response.querySelectorAll('message-content code-block')].filter(b=>isVisible(b) && afterResolved(b) &&
         !b.querySelector('json-yaml-tree-view') && ![...b.querySelectorAll('pre')].some(n=>isVisible(n) && (n.innerText || "").trim())) : []
       let unread=false
       if(waiting.length){
@@ -491,6 +639,7 @@ async function state(id) {
         }
         const stripQuotes=s=>s.replace(/^下载[“"]|^Download\s*[“"]|^打开[“"]|^Open\s*[“"]/i,"").replace(/[”"]$/,"").trim()
         for(const b of response.querySelectorAll('button[aria-label]')){
+          if(!afterResolved(b)) continue
           const aria=(b.getAttribute('aria-label') || "").trim()
           if(/^(?:下载[“"]|Download\s*[“"])/i.test(aria) && !/下载图片|Download image|下载应用/i.test(aria) && isVisible(b)){
             artifacts.push({kind:"direct",name:stripQuotes(aria)||"attachment",format:badgeOf(b),action:"download"})
@@ -505,6 +654,7 @@ async function state(id) {
           }
         }
         for(const b of response.querySelectorAll('button')){
+          if(!afterResolved(b)) continue
           const aria=(b.getAttribute('aria-label') || "").trim()
           const txt=(b.innerText || "").trim()
           if((/^(导出|Export)$/i.test(aria) || /^(导出|Export)$/i.test(txt)) && isVisible(b)){
@@ -514,6 +664,16 @@ async function state(id) {
           }
         }
       }
+      const hasSameContainerPost=!!lastResolvedConf && (String(codeText || baseAnswer).trim().length>0 || artifacts.length>0 || (!!codeBtn && !codeText))
+      const resolvedConfCard=!activeConfCard && !!lastResolvedConf && !hasSameContainerPost
+      const hasPostDecision=!activeConfCard && hasSameContainerPost
+      const rawPills=typeof el.querySelectorAll==="function" ? [...el.querySelectorAll('.remy-plan-pill')] : []
+      const pillEls=rawPills.length ? rawPills : [el.querySelector('.remy-plan-pill')].filter(Boolean)
+      const pill=pillEls.filter(n=>!lastResolvedConf || isAfter(lastResolvedConf,n)).map(n=>(n.innerText || "").trim()).filter(Boolean).at(-1) || ""
+      const doneSel='button[aria-label="复制"],button[aria-label="答得好"],button[aria-label="Copy"],button[aria-label="Good response"]'
+      const spinSel='mat-progress-spinner,mat-progress-bar,.loading-spinner,[aria-label*="正在思考"],[aria-label*="正在生成"]'
+      const hasAfter=sel=>!response?false:lastResolvedConf?[...response.querySelectorAll(sel)].some(afterResolved):!!response.querySelector(sel)
+      const errText=!response?"":lastResolvedConf?([...response.querySelectorAll('[role=alert],error-message')].filter(afterResolved).at(-1)?.innerText || ""):(response.querySelector('[role=alert],error-message')?.innerText || "")
       return {
         turn:el.id,
         prompt:renderLines(promptLines),
@@ -522,30 +682,47 @@ async function state(id) {
         hasJsonViewer:!!codeBtn && !codeText,
         ...(unread?{unread:true}:{}),
         // An attachment starts as an empty element. Its card and buttons follow seconds later.
-        ...([...(response?.querySelectorAll('generated-file')||[])].some(f=>![...f.querySelectorAll('button')].some(b=>isVisible(b)))?{filePending:true}:{}),
+        ...([...(response?.querySelectorAll('generated-file')||[])].filter(afterResolved).some(f=>![...f.querySelectorAll('button')].some(b=>isVisible(b)))?{filePending:true}:{}),
         ...(artifacts.length?{artifacts}:{}),
-        done:!!response?.querySelector('button[aria-label="复制"],button[aria-label="答得好"],button[aria-label="Copy"],button[aria-label="Good response"]'),
+        done:hasAfter(doneSel),
         // Sub-agents report in a status row below the opening statement. The final answer always
         // arrives in a further container, so a turn that ends with this row is not finished,
         // even though Gemini already offers its copy button and labels the plan "完成".
-        ...(response && [...response.querySelectorAll('remy-subagents-status-row')].some(n=>isVisible(n))?{agents:true}:{}),
-        busySpin:[...(response?.querySelectorAll('thinking-dots-animation')||[])].some(n=>isVisible(n)) || !!response?.querySelector('mat-progress-spinner,mat-progress-bar,.loading-spinner,[aria-label*="正在思考"],[aria-label*="正在生成"]'),
-        error:response?.querySelector('[role=alert],error-message')?.innerText || ""
+        ...(response && [...response.querySelectorAll('remy-subagents-status-row')].some(n=>isVisible(n) && afterResolved(n))?{agents:true}:{}),
+        ...(activeConfCard?{activeConfCard:true}:{}),
+        ...(resolvedConfCard?{resolvedConfCard:true}:{}),
+        ...(resolvedCards.length?{resolvedCardCount:resolvedCards.length,resolvedSig:resolvedCards.map(c=>(c.innerText || "").trim()).join("||")}:{}),
+        ...(hasPostDecision?{hasPostDecision:true,postDecisionProgress:pill}:{}),
+        ...(pill?{pill}:{}),
+        busySpin:[...(response?.querySelectorAll('thinking-dots-animation')||[])].some(n=>isVisible(n) && afterResolved(n)) || hasAfter(spinSel),
+        error:errText
       }
     })
     const box=get('.ql-editor[role=textbox]')
     const draftLines=box ? extractLines(box) : []
     const stopBtns=[...document.querySelectorAll('button[aria-label="停止回答"],button[aria-label="停止生成"],button[aria-label="Stop response"],button[aria-label="Stop generating"]')]
-    const chatToggle=[...document.querySelectorAll('.gem-segmented-button-action')].find(b=>/^(对话|Chat)$/i.test(b.innerText.trim()))
     const activeSeg=[...document.querySelectorAll('.gem-segmented-button-action[aria-pressed=true]')].find(b=>!b.closest('model-response'))?.innerText.trim()
+    // Attribute .remy-plan-pill to the latest grouped logical turn (matching groupTurns()).
+    const allContainers=[...document.querySelectorAll('.conversation-container')]
+    let groupStart=Math.max(0,allContainers.length-1)
+    for(let i=allContainers.length-1;i>=0;i--){
+      const qRoot=allContainers[i].querySelector('user-query .query-text')
+      const qLines=qRoot?extractLines(qRoot,true):[...allContainers[i].querySelectorAll('user-query .query-text-line')].map(x=>({kind:"p",text:x.textContent}))
+      if(qLines.some(l=>String(l.text||"").trim())){ groupStart=i; break }
+    }
+    const lastGroup=allContainers.slice(groupStart)
+    let progress
+    for(let i=lastGroup.length-1;i>=0;i--){
+      const t=lastGroup[i].querySelector('.remy-plan-pill')?.innerText.trim()
+      if(t){ progress=t; break }
+    }
     return {
       verified:!!account.trim() && __ACCOUNT_MATCH__.every(x=>account.includes(x)),
       accountEmpty:account.trim()==="",
       url:location.origin+location.pathname,
-      task:activeSeg ? /^(任务|Tasks?)$/i.test(activeSeg) : !!get('chat-window.is-remy-mode'),
-      chatToggleName:chatToggle?chatToggle.innerText.trim():"",
+      task:activeSeg ? /^(任务|Task)$/i.test(activeSeg) : !!get('chat-window.is-remy-mode'),
       model:get('[data-test-id=bard-mode-menu-button]')?.innerText.trim(),
-      progress:get('.remy-plan-pill')?.innerText.trim(),
+      progress,
       draft:renderLines(draftLines), draftLines, focused:!!box && document.activeElement===box,
       busy:stopBtns.some(b=>isVisible(b) && !b.disabled),
       turns
@@ -560,14 +737,18 @@ async function state(id) {
   s.id=s.url.slice(base.length+1)
   s.turns=groupTurns(s.turns)
   const last=s.turns.at(-1)
+  if(last?.hasPostDecision) s.progress=last.postDecisionProgress || undefined
   const progPending=!!s.task && !!last && !!s.progress && !/^(完成|已完成|Completed|Done)$/i.test(s.progress)
   const ansText=String(last?.answer || "").trim()
   const interimBroadcast=!!s.task && ansText.length>0 && ansText.length<400 && !/^[\[{]/.test(ansText) &&
     /(?:并行处理中|正在并行|分\s*\d+\s*组.*并行|子代理.*(?:运行中|处理中|执行中)|等待.*(?:子代理|sub-?agent)|running\s+tasks?\s+in\s+parallel|dispatching\s+(?:\d+\s+)?sub-?agents?|processing\s+in\s+parallel)/i.test(ansText)
-  const needsInput=/等待.*确认|需要.*批准|需要.*输入/.test(s.progress)
-  s.status=(s.busy || last?.busySpin)?"generating":last?.error?"error":needsInput?"needs_input":
-    (progPending || interimBroadcast || last?.agents)?"generating":
-    last?.done && (last.answer || last.artifacts?.length)?"completed":!s.id && !last?"ready":"pending"
+  // Sidebar badges only prioritize observation; terminal needs_input requires current-turn page evidence.
+  // Resolved confirmation cards awaiting their continuation beat stale approval progress labels.
+  const awaitingApproval=!!last?.resolvedConfCard && !last?.activeConfCard
+  const needsInput=!!last?.activeConfCard || (!awaitingApproval && /等待.*确认|需要.*批准|需要.*输入/.test(s.progress||""))
+  s.status=last?.activeConfCard?"needs_input":(s.busy || last?.busySpin)?"generating":last?.error?"error":needsInput?"needs_input":
+    (awaitingApproval || progPending || interimBroadcast || last?.agents)?"generating":
+    last?.done && (ansText || last.artifacts?.length)?"completed":!s.id && !last?"ready":"pending"
   // Nothing on the page moves, only the text or the agent row says that more will come.
   if(s.status==="generating" && (last?.agents || (interimBroadcast && !progPending)) && !last.busySpin && !s.busy) s.awaitingFinal=true
   // Reported as an error, never as a delivered answer. Workers from before this
@@ -595,16 +776,29 @@ async function state(id) {
 async function ensureJsonCodeView(s,targetTurn){
   if(!s || args.action==="all" || s.busy) return s
   const match=targetTurn ? s.turns.find(t=>t.turn===targetTurn) : s.turns.at(-1)
-  if(!match?.hasJsonViewer || !match?.done || match?.error) return s
-  const cids=match.containerIds || (match.turn?[match.turn]:[])
+  if(!match?.hasJsonViewer || !match?.done || match?.error || match?.activeConfCard || match?.resolvedConfCard) return s
+  const cids=match.activeContainerIds || match.containerIds || (match.turn?[match.turn]:[])
   const clicked=await p.evaluate(ids=>{
     const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
     const roots=ids.length
       ? [...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id))
       : [...document.querySelectorAll('.conversation-container')].slice(-1)
+    const afterConf=resp=>{
+      const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+      const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+      if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+      const cut=cards.filter(c=>{
+        const btns=[...c.querySelectorAll('button')].filter(isConf)
+        return btns.length>0 && btns.every(b=>b.disabled)
+      }).at(-1)
+      return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+    }
     let didClick=false
     for(const r of roots){
-      const btns=[...r.querySelectorAll('model-response .gem-segmented-button-action')].filter(b=>isVisible(b))
+      const resp=r.querySelector('model-response')
+      if(!resp) continue
+      const after=afterConf(resp)
+      const btns=[...resp.querySelectorAll('.gem-segmented-button-action')].filter(b=>isVisible(b) && after(b))
       const hasTree=btns.some(b=>/^Tree$/i.test((b.innerText || "").trim()))
       const codeBtn=hasTree ? btns.find(b=>/^(代码|Code)$/i.test((b.innerText || "").trim())) : null
       if(codeBtn && codeBtn.getAttribute("aria-pressed")!=="true"){
@@ -618,19 +812,30 @@ async function ensureJsonCodeView(s,targetTurn){
   try {
     await p.waitForFunction(ids=>{
       const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const afterConf=resp=>{
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+        if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+        const cut=cards.filter(c=>{
+          const btns=[...c.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        }).at(-1)
+        return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+      }
       const roots=ids.length
         ? [...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id))
         : [...document.querySelectorAll('.conversation-container')].slice(-1)
       return roots.some(r=>{
         const resp=r.querySelector('model-response')
         if(!resp) return false
-        const btns=[...resp.querySelectorAll('.gem-segmented-button-action')].filter(isVisible)
+        const after=afterConf(resp)
+        const btns=[...resp.querySelectorAll('.gem-segmented-button-action')].filter(b=>isVisible(b) && after(b))
         const hasTree=btns.some(b=>/^Tree$/i.test((b.innerText || "").trim()))
         const codeBtn=hasTree ? btns.find(b=>/^(代码|Code)$/i.test((b.innerText || "").trim())) : null
         if(!codeBtn || codeBtn.getAttribute("aria-pressed")!=="true") return false
         let box=codeBtn.parentElement
         while(box && box!==resp){
-          if([...box.querySelectorAll('pre')].some(n=>isVisible(n) && (n.innerText || "").trim().length>0)) return true
+          if([...box.querySelectorAll('pre')].some(n=>isVisible(n) && after(n) && (n.innerText || "").trim().length>0)) return true
           box=box.parentElement
         }
         return false
@@ -641,11 +846,13 @@ async function ensureJsonCodeView(s,targetTurn){
 }
 async function open(id) {
   if(existing){
+    await checkPageGate(p,handle?.label||"")
     const current=await state(null)
     if(current.id===id) return current
     check(canLeave(current),"No idle Gemini tab")
     const path="__BASE_PATH__"+(id?"/"+id:"")
     const selector='a[href="'+path+'"],a[href^="'+path+'?"]'
+    await dismissWellbeingDialog()
     if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true)
     await p.snapshot()
     check(await p.evaluate(sel=>{
@@ -668,6 +875,7 @@ async function open(id) {
         if(id && !await p.evaluate(sel=>!!document.querySelector(sel),selector)) await expand(true)
         check(await p.evaluate(sel=>!!document.querySelector(sel),selector),"Chat not found in sidebar")
       }
+      await dismissWellbeingDialog()
       try {
         await p.waitForFunction(()=>![...document.querySelectorAll('[role=menu],.cdk-overlay-backdrop')]
           .some(n=>n.getClientRects().length && getComputedStyle(n).pointerEvents!=="none"),undefined,{timeout:2000})
@@ -712,17 +920,16 @@ async function open(id) {
   }
   const destination=new URL(await p.url())
   if(destination.pathname.startsWith("/sorry/") || await p.evaluate(()=>!!document.querySelector('iframe[title="reCAPTCHA"]'))){
-    await appendEvent("risk_signal",{signal:"google_verification",url:destination.href})
-    await task.handOff()
-    throw Error("Google verification required")
+    await safeHandOffAndGate("verification","Google verification required",{url:destination.origin+destination.pathname})
   }
+  await checkPageGate(p,handle?.label||"")
   await p.waitForFunction(()=>__ACCOUNT_MATCH__.every(x=>(document.querySelector('a[gem-open-account-menu]')?.innerText||"").includes(x)) && !!document.querySelector('a[gem-open-account-menu]') && document.querySelector('.ql-editor[role=textbox]'),undefined,{timeout:90000})
   await state(id)
   await p.waitForSelector("[data-test-id=bard-mode-menu-button]",{timeout:90000})
   if(id) {
-    await p.waitForFunction(()=>document.querySelector('.conversation-container user-query'),undefined,{timeout:90000})
+    await p.waitForFunction(()=>document.querySelector('.conversation-container user-query,.conversation-container model-response remy-confirmation-card-v2'),undefined,{timeout:90000})
     try {
-      await p.waitForFunction(()=>!!document.querySelector('.conversation-container model-response button[aria-label="复制"],.conversation-container model-response button[aria-label="答得好"],.conversation-container model-response button[aria-label="Copy"],.conversation-container model-response button[aria-label="Good response"],.conversation-container model-response [role=alert],.conversation-container model-response error-message,button[aria-label="停止回答"],button[aria-label="停止生成"],button[aria-label="Stop response"],button[aria-label="Stop generating"]'),undefined,{timeout:3000})
+      await p.waitForFunction(()=>!!document.querySelector('.conversation-container model-response button[aria-label="复制"],.conversation-container model-response button[aria-label="答得好"],.conversation-container model-response button[aria-label="Copy"],.conversation-container model-response button[aria-label="Good response"],.conversation-container model-response remy-confirmation-card-v2,.conversation-container model-response [role=alert],.conversation-container model-response error-message,button[aria-label="停止回答"],button[aria-label="停止生成"],button[aria-label="Stop response"],button[aria-label="Stop generating"]'),undefined,{timeout:3000})
     } catch {}
   }
   await p.snapshot()
@@ -731,7 +938,7 @@ async function open(id) {
 function report(s,history=false) {
   const last=s.turns.at(-1)
   const result={id:s.id,url:s.url,status:s.status,mode:s.task?"任务":"对话",model:s.model,progress:s.progress,turn:last?.turn,error:last?.error||undefined,rateLimited:s.rateLimited||undefined,fetchFailed:s.fetchFailed||undefined,awaitingFinal:s.awaitingFinal||undefined}
-  if(history) result.turns=s.turns.map(({promptLines,containerIds,hasJsonViewer,busySpin,agents,filePending,...rest})=>rest)
+  if(history) result.turns=s.turns.map(({promptLines,containerIds,activeContainerIds,hasJsonViewer,busySpin,agents,filePending,activeConfCard,resolvedConfCard,resolvedCardCount,resolvedSig,hasPostDecision,postDecisionProgress,pill,...rest})=>rest)
   if(s.status==="completed" && args.action!=="all"){
     result.reply=last.answer
     if(last.artifacts?.length) result.artifacts=last.artifacts
@@ -778,36 +985,53 @@ function matchesFilter(pattern,fields){
   const re=new RegExp(pat.replace(/[.+?^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*"),"i")
   return fields.some(f=>f && re.test(String(f)))
 }
-async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
+async function downloadArtifacts(s,targetTurn,outDir,filterName="",beforeClick=null){
   const fs=await import("node:fs/promises")
   const crypto=await import("node:crypto")
   const pathMod=await import("node:path")
   await fs.mkdir(outDir,{recursive:true})
   const match=targetTurn ? s.turns.find(t=>t.turn===targetTurn) : s.turns.at(-1)
   if(!match) return {downloadDir:outDir,downloads:[],downloadSummary:{total:0,ok:0,failed:0,skipped:0}}
-  const cids=match.containerIds || (match.turn?[match.turn]:[])
+  const cids=match.activeContainerIds || match.containerIds || (match.turn?[match.turn]:[])
   const usedNames=new Set()
   const downloads=[]
   let dlPage=null
+  const publishFile=async(tmp,rawName,fallbackStem,fallbackExt)=>{
+    const cleanBase=sanitizeFilename(rawName,fallbackStem,fallbackExt)
+    for(let n=1;n<1000;n++){
+      const cand=uniqueFilename(cleanBase,usedNames)
+      const dest=pathMod.join(outDir,cand)
+      try {
+        // Atomic no-overwrite publish via hard link (fail closed on non-EEXIST errors).
+        await fs.link(tmp,dest)
+      } catch(e) {
+        if(e?.code==="EEXIST") continue
+        throw e
+      }
+      await fs.unlink(tmp)
+      return {name:cand,path:dest}
+    }
+    throw Error("Could not allocate unique download filename")
+  }
   const writeBytes=async(buf,rawName,fallbackStem,fallbackExt)=>{
-    const safe=uniqueFilename(sanitizeFilename(rawName,fallbackStem,fallbackExt),usedNames)
-    const dest=pathMod.join(outDir,safe)
-    const tmp=dest+".gemini-ego-"+process.pid+".tmp"
+    const tmp=pathMod.join(outDir,".gemini-ego-"+process.pid+"-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".tmp")
     await fs.writeFile(tmp,buf)
-    await fs.rename(tmp,dest)
-    const sha256=crypto.createHash("sha256").update(buf).digest("hex")
-    return {name:safe,path:dest,bytes:buf.length,sha256}
+    try {
+      const pub=await publishFile(tmp,rawName,fallbackStem,fallbackExt)
+      const sha256=crypto.createHash("sha256").update(buf).digest("hex")
+      return {...pub,bytes:buf.length,sha256}
+    } catch(e) { await fs.unlink(tmp).catch(()=>{}); throw e }
   }
   const saveDownloadObj=async(dlObj,fallbackStem,fallbackExt)=>{
     const suggested=typeof dlObj.suggestedFilename==="function"?dlObj.suggestedFilename():""
-    const safe=uniqueFilename(sanitizeFilename(suggested,fallbackStem,fallbackExt),usedNames)
-    const dest=pathMod.join(outDir,safe)
-    const tmp=dest+".gemini-ego-"+process.pid+".tmp"
+    const tmp=pathMod.join(outDir,".gemini-ego-"+process.pid+"-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".tmp")
     await dlObj.saveAs(tmp)
-    const buf=await fs.readFile(tmp)
-    await fs.rename(tmp,dest)
-    const sha256=crypto.createHash("sha256").update(buf).digest("hex")
-    return {name:safe,path:dest,bytes:buf.length,sha256}
+    try {
+      const buf=await fs.readFile(tmp)
+      const pub=await publishFile(tmp,suggested,fallbackStem,fallbackExt)
+      const sha256=crypto.createHash("sha256").update(buf).digest("hex")
+      return {...pub,bytes:buf.length,sha256}
+    } catch(e) { await fs.unlink(tmp).catch(()=>{}); throw e }
   }
   const ensureDlPage=async()=>{
     if(!dlPage && typeof task?.newPage==="function") dlPage=await task.newPage()
@@ -880,11 +1104,13 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
         return saveDownloadObj(dl,u.filename||fallbackStem,fallbackExt)
       }
       if(typeof p.fetch==="function"){
-        const safe=uniqueFilename(sanitizeFilename(u.filename,fallbackStem,fallbackExt),usedNames)
-        const dest=pathMod.join(outDir,safe)
-        await p.fetch(u.url,{saveAs:dest,timeout:30000})
-        const buf=await fs.readFile(dest)
-        return {name:safe,path:dest,bytes:buf.length,sha256:crypto.createHash("sha256").update(buf).digest("hex")}
+        const tmp=pathMod.join(outDir,".gemini-ego-"+process.pid+"-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".tmp")
+        await p.fetch(u.url,{saveAs:tmp,timeout:30000})
+        try {
+          const buf=await fs.readFile(tmp)
+          const pub=await publishFile(tmp,u.filename,fallbackStem,fallbackExt)
+          return {...pub,bytes:buf.length,sha256:crypto.createHash("sha256").update(buf).digest("hex")}
+        } catch(e) { await fs.unlink(tmp).catch(()=>{}); throw e }
       }
       throw Error("Cannot download URL without newPage or fetch")
     }
@@ -894,7 +1120,89 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
     }
     throw Error("No download triggered")
   }
+  let cutStamp=null
+  const guardTarget=async(sel,cid,atomicClick=null)=>{
+    if(!beforeClick){
+      if(atomicClick) await atomicClick.fallback()
+      return
+    }
+    const {state:fresh,abort}=await beforeClick()
+    const freshMatch=targetTurn ? fresh.turns.find(t=>t.turn===targetTurn) : fresh.turns.at(-1)
+    const freshCids=freshMatch?.activeContainerIds || freshMatch?.containerIds || (freshMatch?.turn?[freshMatch.turn]:[])
+    const allIds=freshMatch?.containerIds || freshCids
+    if(cid && freshCids.length && !freshCids.includes(cid)) await abort()
+    if(sel){
+      const expectedCutSig=(cutStamp && typeof cutStamp==="object" && "sig" in cutStamp) ? cutStamp.sig : null
+      const res=await p.evaluate(({sel,cid,ids,allIds,expectedCutSig,clickMode,menuIdx,menuText})=>{
+        const node=document.querySelector(sel)
+        if(!node) return {ok:false}
+        const root=node.closest?.('.conversation-container')
+        if(!root) return {ok:false}
+        if(cid && root.id!==cid) return {ok:false}
+        if(ids.length && !ids.includes(root.id)) return {ok:false}
+        const resp=root.querySelector('model-response')
+        if(!resp) return {ok:false}
+        const owned=typeof resp.contains==="function"
+          ? resp.contains(node)
+          : ([...resp.querySelectorAll('button')].includes(node) || [...resp.querySelectorAll('button[aria-label]')].includes(node))
+        if(!owned) return {ok:false}
+        const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const containers=[...document.querySelectorAll('.conversation-container')]
+        const startIdx=allIds.length ? containers.findIndex(c=>c.id===allIds[0]) : containers.findIndex(c=>c===root)
+        if(startIdx<0) return {ok:false}
+        const turnConts=[]
+        for(let i=startIdx;i<containers.length;i++){
+          const c=containers[i]
+          if(i>startIdx){
+            const qRoot=c.querySelector('user-query .query-text')
+            const hasP=qRoot ? [...(qRoot.children||[])].some(ch=>String(ch.textContent||"").trim()) : [...c.querySelectorAll('user-query .query-text-line')].some(x=>String(x.textContent||"").trim())
+            if(hasP) return {ok:false}
+          }
+          turnConts.push(c)
+        }
+        let lastCutIdx=-1,lastCutCard=null
+        const liveCuts=[]
+        for(let i=0;i<turnConts.length;i++){
+          const r2=turnConts[i].querySelector('model-response')
+          if(!r2) continue
+          const cards=[...r2.querySelectorAll('remy-confirmation-card-v2')]
+          if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return {ok:false}
+          const resolved=cards.filter(c=>{
+            const btns=[...c.querySelectorAll('button')].filter(isConf)
+            return btns.length>0 && btns.every(b=>b.disabled)
+          })
+          for(const card of resolved){
+            const tok=typeof card.getAttribute==="function" ? (card.getAttribute('data-gemini-ego-cut') || "") : ""
+            liveCuts.push(turnConts[i].id+":"+tok)
+          }
+          if(resolved.length){ lastCutIdx=i; lastCutCard=resolved.at(-1) }
+        }
+        if(expectedCutSig!==null && liveCuts.join(",")!==expectedCutSig) return {ok:false}
+        const rootIdx=turnConts.findIndex(c=>c===root)
+        if(rootIdx<0) return {ok:false}
+        if(lastCutIdx>rootIdx) return {ok:false}
+        if(lastCutIdx===rootIdx && lastCutCard){
+          if(!(typeof lastCutCard.compareDocumentPosition==="function" && !!((lastCutCard.compareDocumentPosition(node)&4) && !lastCutCard.contains(node)))) return {ok:false}
+        }
+        if(clickMode==="node"){ node.click(); return {ok:true,clicked:true} }
+        if(clickMode==="menu"){
+          const nodes=[...document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item')].filter(n=>(n.innerText || "").trim())
+          const target=nodes[menuIdx]
+          const norm=(target?.innerText || "").trim().replace(/\s+/g," ")
+          const isCloud=/云端硬盘|Google\s*(?:Drive|Docs|Sheets|Slides|协作平台|Sites|Colab)/i.test(norm)
+          if(!target || norm!==menuText || isCloud) return {ok:false}
+          target.click()
+          return {ok:true,clicked:true}
+        }
+        return {ok:true}
+      },{sel,cid,ids:freshCids,allIds,expectedCutSig,clickMode:atomicClick?.mode||"",menuIdx:atomicClick?.index??-1,menuText:atomicClick?.text||""})
+      if(res && typeof res==="object" && res.ok===false) await abort()
+      if(atomicClick && !(res && typeof res==="object" && res.clicked)) await atomicClick.fallback()
+    }
+  }
   const exportFromMarkedBtn=async(btnSel,meta)=>{
+    await guardTarget(btnSel,meta.cid)
     await p.click(btnSel)
     try {
       await p.waitForFunction(()=>document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item').length>0,undefined,{timeout:5000})
@@ -902,10 +1210,10 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
       await closeMenus()
       return {status:"skipped",reason:"export_menu_not_opened"}
     }
-    const items=await p.evaluate(()=>[...document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item')].map((n,index)=>({
-      index,
-      text:(n.innerText||"").trim().replace(/\s+/g," ")
-    })).filter(x=>x.text))
+    const items=await p.evaluate(()=>[...document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item')]
+      .map(n=>(n.innerText||"").trim().replace(/\s+/g," "))
+      .filter(Boolean)
+      .map((text,index)=>({index,text})))
     const isCloud=t=>/云端硬盘|Google\s*(?:Drive|Docs|Sheets|Slides|协作平台|Sites|Colab)/i.test(t)
     const fmt=String(meta.format||"").toLowerCase()
     let pick=fmt ? items.find(x=>x.text.toLowerCase()==="."+fmt) : null
@@ -921,26 +1229,68 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
       return {status:"filtered"}
     }
     const beforeDirect=typeof p.waitForEvent==="function" ? p.waitForEvent("download",{timeout:5000}).catch(()=>null) : null
-    await p.evaluate(idx=>{
+    await guardTarget(btnSel,meta.cid,{mode:"menu",index:pick.index,text:pick.text,fallback:()=>p.evaluate(idx=>{
       const nodes=[...document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item')].filter(n=>(n.innerText||"").trim())
       nodes[idx]?.click()
-    },pick.index)
+    },pick.index)})
     const saved=await drainCaptured(meta.name,inferredExt,beforeDirect)
     await closeMenus()
     return {status:"ok",saved,format:inferredExt||meta.format||""}
   }
   try {
+    await dismissWellbeingDialog()
     await installHooks()
+    cutStamp=await p.evaluate(allIds=>{
+      const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+      const containers=[...document.querySelectorAll('.conversation-container')]
+      const startIdx=allIds.length ? containers.findIndex(c=>c.id===allIds[0]) : Math.max(0,containers.length-1)
+      if(startIdx<0) return {sig:""}
+      let seq=0
+      const stamped=[]
+      for(let i=startIdx;i<containers.length;i++){
+        const c=containers[i]
+        if(i>startIdx){
+          const qRoot=c.querySelector('user-query .query-text')
+          const hasP=qRoot ? [...(qRoot.children||[])].some(ch=>String(ch.textContent||"").trim()) : [...c.querySelectorAll('user-query .query-text-line')].some(x=>String(x.textContent||"").trim())
+          if(hasP) break
+        }
+        const r2=c.querySelector('model-response')
+        if(!r2) continue
+        const resolved=[...r2.querySelectorAll('remy-confirmation-card-v2')].filter(card=>{
+          const btns=[...card.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        })
+        for(const card of resolved){
+          const tok=`cut_${seq++}`
+          if(typeof card.setAttribute==="function") card.setAttribute('data-gemini-ego-cut',tok)
+          stamped.push(c.id+":"+tok)
+        }
+      }
+      return {sig:stamped.join(",")}
+    },match.containerIds || cids)
     // 1. Direct download buttons (.zip, .tar.gz, .jsonl, etc.)
     const directItems=await p.evaluate(ids=>{
       const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const afterConf=resp=>{
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+        if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+        const cut=cards.filter(c=>{
+          const btns=[...c.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        }).at(-1)
+        return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+      }
       const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
       const list=[]
       let idx=0
       for(const r of roots){
         const resp=r.querySelector('model-response')
         if(!resp) continue
+        const after=afterConf(resp)
         for(const b of resp.querySelectorAll('button[aria-label]')){
+          if(!after(b)) continue
           const aria=(b.getAttribute('aria-label')||"").trim()
           if(/^(?:下载[“"]|Download\s*[“"])/i.test(aria) && !/下载图片|Download image|下载应用/i.test(aria) && isVisible(b)){
             const id=`d${idx++}`
@@ -949,7 +1299,7 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
             const tokens=(card?.innerText||"").split(/\s+/).map(x=>x.trim()).filter(Boolean)
             const badge=tokens.find(t=>/^(ZIP|GZ|TGZ|JSONL|JSON|PDF|CSV|DOCX|XLSX|PPTX|MD|TXT)$/i.test(t))||""
             const name=aria.replace(/^下载[“"]|^Download\s*[“"]/i,"").replace(/[”"]$/,"").trim()||"attachment"
-            list.push({id,name,format:badge.toLowerCase()})
+            list.push({id,cid:r.id,name,format:badge.toLowerCase()})
           }
         }
       }
@@ -959,23 +1309,37 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
       if(filterName && !matchesFilter(filterName,[item.name,item.format,item.name+(item.format?"."+item.format:"")])) continue
       try {
         const directP=typeof p.waitForEvent==="function" ? p.waitForEvent("download",{timeout:8000}).catch(()=>null) : null
+        await guardTarget(`[data-gemini-ego-dl="${item.id}"]`,item.cid)
         await p.click(`[data-gemini-ego-dl="${item.id}"]`)
         const saved=await drainCaptured(item.name,item.format,directP)
         downloads.push({...saved,kind:"direct",format:item.format||pathMod.extname(saved.name).slice(1).toLowerCase(),status:"ok"})
       } catch(e) {
+        if(e?.downloadAbort) throw e
         downloads.push({name:item.name,kind:"direct",format:item.format,status:"error",error:e.message})
       }
     }
     // 2. Already-expanded inline Canvas / Document / Slides panels (导出 / Export)
     const canvasItems=await p.evaluate(ids=>{
       const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const afterConf=resp=>{
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+        if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+        const cut=cards.filter(c=>{
+          const btns=[...c.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        }).at(-1)
+        return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+      }
       const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
       const list=[]
       let idx=0
       for(const r of roots){
         const resp=r.querySelector('model-response')
         if(!resp) continue
+        const after=afterConf(resp)
         for(const b of resp.querySelectorAll('button')){
+          if(!after(b)) continue
           const aria=(b.getAttribute('aria-label')||"").trim()
           const txt=(b.innerText||"").trim()
           if((/^(导出|Export)$/i.test(aria) || /^(导出|Export)$/i.test(txt)) && isVisible(b)){
@@ -985,7 +1349,7 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
             const imgAlt=hdr?.querySelector('img[alt]')?.getAttribute('alt')||""
             const altM=imgAlt.match(/^([A-Za-z0-9]{2,8})\s*(?:图标|icon)/i)
             const title=(hdr?.innerText||"").replace(/\b(?:导出|Export|分享|Share|全屏|Fullscreen|关闭|Close|已保存更改)\b/gi,"").trim().split("\n")[0]?.trim()||`canvas_${idx}`
-            list.push({id,name:title.slice(0,80),format:altM?altM[1].toLowerCase():""})
+            list.push({id,cid:r.id,name:title.slice(0,80),format:altM?altM[1].toLowerCase():""})
           }
         }
       }
@@ -999,19 +1363,32 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
         else downloads.push({name:item.name,kind:"canvas",format:item.format,status:res.status,reason:res.reason,menuItems:res.menuItems})
       } catch(e) {
         await closeMenus().catch(()=>{})
+        if(e?.downloadAbort) throw e
         downloads.push({name:item.name,kind:"canvas",format:item.format,status:"error",error:e.message})
       }
     }
     // 3. Collapsed document/code cards (打开 -> inline viewer -> 导出)
     const cardItems=await p.evaluate(ids=>{
       const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const afterConf=resp=>{
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+        if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+        const cut=cards.filter(c=>{
+          const btns=[...c.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        }).at(-1)
+        return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+      }
       const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
       const list=[]
       let idx=0
       for(const r of roots){
         const resp=r.querySelector('model-response')
         if(!resp) continue
+        const after=afterConf(resp)
         for(const b of resp.querySelectorAll('button[aria-label]')){
+          if(!after(b)) continue
           const aria=(b.getAttribute('aria-label')||"").trim()
           if(/^(?:打开[“"]|Open\s*[“"])/i.test(aria) && /^(打开|Open)$/i.test((b.innerText||"").trim()) && isVisible(b)){
             const id=`k${idx++}`
@@ -1020,7 +1397,7 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
             const tokens=(card?.innerText||"").split(/\s+/).map(x=>x.trim()).filter(Boolean)
             const badge=tokens.find(t=>/^(CSV|TSV|DOCX|DOC|XLSX|XLS|PDF|PPTX|PPT|YAML|YML|XML|MD|TXT|HTML|RTF|JSON|JSONL)$/i.test(t))||""
             const name=aria.replace(/^打开[“"]|^Open\s*[“"]/i,"").replace(/[”"]$/,"").trim()||"document"
-            list.push({id,name,format:badge.toLowerCase()})
+            list.push({id,cid:r.id,name,format:badge.toLowerCase()})
           }
         }
       }
@@ -1028,19 +1405,48 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
     },cids)
     for(const item of cardItems){
       if(filterName && !matchesFilter(filterName,[item.name,item.format,item.name+(item.format?"."+item.format:"")])) continue
+      await guardTarget(`[data-gemini-ego-open="${item.id}"]`,item.cid)
       try {
         await p.click(`[data-gemini-ego-open="${item.id}"]`)
         await p.waitForFunction(ids=>{
           const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+          const afterConf=resp=>{
+            const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+            const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+            if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+            const cut=cards.filter(c=>{
+              const btns=[...c.querySelectorAll('button')].filter(isConf)
+              return btns.length>0 && btns.every(b=>b.disabled)
+            }).at(-1)
+            return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+          }
           const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
-          return roots.some(r=>[...r.querySelectorAll('model-response button')].some(b=>!b.hasAttribute('data-gemini-ego-exp') && isVisible(b) && (/^(导出|Export)$/i.test((b.getAttribute('aria-label')||"").trim()) || /^(导出|Export)$/i.test((b.innerText||"").trim()))))
+          return roots.some(r=>{
+            const resp=r.querySelector('model-response')
+            if(!resp) return false
+            const after=afterConf(resp)
+            return [...resp.querySelectorAll('button')].some(b=>after(b) && !b.hasAttribute('data-gemini-ego-exp') && isVisible(b) && (/^(导出|Export)$/i.test((b.getAttribute('aria-label')||"").trim()) || /^(导出|Export)$/i.test((b.innerText||"").trim())))
+          })
         },cids,{timeout:8000})
         const expId=`kc_${item.id}`
         const tagged=await p.evaluate(({ids,expId})=>{
           const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+          const afterConf=resp=>{
+            const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+            const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+            if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+            const cut=cards.filter(c=>{
+              const btns=[...c.querySelectorAll('button')].filter(isConf)
+              return btns.length>0 && btns.every(b=>b.disabled)
+            }).at(-1)
+            return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+          }
           const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
           for(const r of roots){
-            const btn=[...r.querySelectorAll('model-response button')].find(b=>!b.hasAttribute('data-gemini-ego-exp') && isVisible(b) && (/^(导出|Export)$/i.test((b.getAttribute('aria-label')||"").trim()) || /^(导出|Export)$/i.test((b.innerText||"").trim())))
+            const resp=r.querySelector('model-response')
+            if(!resp) continue
+            const after=afterConf(resp)
+            const btn=[...resp.querySelectorAll('button')].find(b=>after(b) && !b.hasAttribute('data-gemini-ego-exp') && isVisible(b) && (/^(导出|Export)$/i.test((b.getAttribute('aria-label')||"").trim()) || /^(导出|Export)$/i.test((b.innerText||"").trim())))
             if(btn){ btn.setAttribute('data-gemini-ego-exp',expId); return true }
           }
           return false
@@ -1052,18 +1458,32 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
         else downloads.push({name:item.name,kind:"card",format:item.format,status:res.status,reason:res.reason,menuItems:res.menuItems})
       } catch(e) {
         await closeMenus().catch(()=>{})
+        if(e?.downloadAbort) throw e
         downloads.push({name:item.name,kind:"card",format:item.format,status:"error",error:e.message})
       }
     }
     // 4. Embedded images (下载图片 / Download image)
     const imgItems=await p.evaluate(ids=>{
+      const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+      const afterConf=resp=>{
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const cards=[...resp.querySelectorAll('remy-confirmation-card-v2')]
+        if(cards.some(c=>[...c.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return ()=>false
+        const cut=cards.filter(c=>{
+          const btns=[...c.querySelectorAll('button')].filter(isConf)
+          return btns.length>0 && btns.every(b=>b.disabled)
+        }).at(-1)
+        return n=>!cut || (typeof cut.compareDocumentPosition==="function" && !!((cut.compareDocumentPosition(n)&4) && !cut.contains(n)))
+      }
       const roots=ids.length?[...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)):[...document.querySelectorAll('.conversation-container')].slice(-1)
       const list=[]
       let idx=0
       for(const r of roots){
         const resp=r.querySelector('model-response')
         if(!resp) continue
+        const after=afterConf(resp)
         for(const b of resp.querySelectorAll('button[aria-label="下载图片"],button[aria-label="Download image"]')){
+          if(!after(b)) continue
           const box=b.closest('[class*="image"],figure,div')||b.parentElement
           if(!box || !box.getClientRects().length) continue
           const id=`i${idx++}`
@@ -1071,22 +1491,59 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
           box.setAttribute('data-gemini-ego-imgbox',id)
           const img=box.querySelector('img')
           const name=(img?.getAttribute('alt')||`image_${idx}`).trim()
-          list.push({id,name,format:"png",src:img?.src||""})
+          list.push({id,cid:r.id,name,format:"png",src:img?.src||""})
         }
       }
       return list
     },cids)
     for(const item of imgItems){
       if(filterName && !matchesFilter(filterName,[item.name,item.format,item.name+".png"])) continue
+      await guardTarget(`[data-gemini-ego-imgdl="${item.id}"]`,item.cid)
       try {
         if(typeof p.hover==="function") await p.hover(`[data-gemini-ego-imgbox="${item.id}"]`).catch(()=>{})
         const directP=typeof p.waitForEvent==="function" ? p.waitForEvent("download",{timeout:8000}).catch(()=>null) : null
-        await p.evaluate(id=>document.querySelector(`[data-gemini-ego-imgdl="${id}"]`)?.click(),item.id)
+        await guardTarget(`[data-gemini-ego-imgdl="${item.id}"]`,item.cid,{mode:"node",fallback:()=>p.evaluate(id=>document.querySelector(`[data-gemini-ego-imgdl="${id}"]`)?.click(),item.id)})
         const saved=await drainCaptured(item.name,"png",directP)
         downloads.push({...saved,kind:"image",format:pathMod.extname(saved.name).slice(1).toLowerCase()||"png",status:"ok"})
       } catch(e) {
+        if(e?.downloadAbort) throw e
         downloads.push({name:item.name,kind:"image",format:"png",status:"error",error:e.message})
       }
+    }
+    if(beforeClick && cutStamp && typeof cutStamp==="object" && "sig" in cutStamp){
+      const {state:freshEnd,abort}=await beforeClick()
+      const freshMatch=targetTurn ? freshEnd.turns.find(t=>t.turn===targetTurn) : freshEnd.turns.at(-1)
+      const allIds=freshMatch?.containerIds || cids
+      const endCheck=await p.evaluate(({allIds,expectedCutSig})=>{
+        const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+        const isConf=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+        const containers=[...document.querySelectorAll('.conversation-container')]
+        const startIdx=allIds.length ? containers.findIndex(c=>c.id===allIds[0]) : Math.max(0,containers.length-1)
+        if(startIdx<0) return {ok:false}
+        const liveCuts=[]
+        for(let i=startIdx;i<containers.length;i++){
+          const c=containers[i]
+          if(i>startIdx){
+            const qRoot=c.querySelector('user-query .query-text')
+            const hasP=qRoot ? [...(qRoot.children||[])].some(ch=>String(ch.textContent||"").trim()) : [...c.querySelectorAll('user-query .query-text-line')].some(x=>String(x.textContent||"").trim())
+            if(hasP) return {ok:false}
+          }
+          const r2=c.querySelector('model-response')
+          if(!r2) continue
+          const cards=[...r2.querySelectorAll('remy-confirmation-card-v2')]
+          if(cards.some(card=>[...card.querySelectorAll('button')].some(b=>isConf(b) && !b.disabled))) return {ok:false}
+          const resolved=cards.filter(card=>{
+            const btns=[...card.querySelectorAll('button')].filter(isConf)
+            return btns.length>0 && btns.every(b=>b.disabled)
+          })
+          for(const card of resolved){
+            const tok=typeof card.getAttribute==="function" ? (card.getAttribute('data-gemini-ego-cut') || "") : ""
+            liveCuts.push(c.id+":"+tok)
+          }
+        }
+        return {ok:liveCuts.join(",")===expectedCutSig}
+      },{allIds,expectedCutSig:cutStamp.sig})
+      if(endCheck && typeof endCheck==="object" && endCheck.ok===false) await abort()
     }
   } finally {
     await closeMenus().catch(()=>{})
@@ -1095,7 +1552,7 @@ async function downloadArtifacts(s,targetTurn,outDir,filterName=""){
       if(window.__geminiEgoOrigOpen){ window.open=window.__geminiEgoOrigOpen; delete window.__geminiEgoOrigOpen }
       if(window.__geminiEgoOrigAClick){ HTMLAnchorElement.prototype.click=window.__geminiEgoOrigAClick; delete window.__geminiEgoOrigAClick }
       delete window.__geminiEgoDl
-      for(const attr of ['data-gemini-ego-dl','data-gemini-ego-exp','data-gemini-ego-open','data-gemini-ego-imgdl','data-gemini-ego-imgbox']){
+      for(const attr of ['data-gemini-ego-dl','data-gemini-ego-exp','data-gemini-ego-open','data-gemini-ego-imgdl','data-gemini-ego-imgbox','data-gemini-ego-cut']){
         for(const n of document.querySelectorAll(`[${attr}]`)) n.removeAttribute(attr)
       }
     }).catch(()=>{})
@@ -1153,6 +1610,7 @@ async function expand(sidebar){
 }
 async function list(){
   if(!existing) await open("")
+  else await checkPageGate(p,handle?.label||"")
   await p.waitForFunction(()=>document.querySelector('a[href^="__BASE_PATH__/"]'),undefined,{timeout:45000})
   await expand(true)
   return p.evaluate(()=>[...new Map([...document.links].filter(a=>a.origin===location.origin && /^__BASE_PATH_RE__\/[a-zA-Z0-9_-]+$/.test(a.pathname)).map(a=>{
@@ -1172,6 +1630,36 @@ async function taskLimitNotice(dismiss=false){
     return true
   },{source:TASK_LIMIT_NOTICE.source,dismiss})===true
 }
+// Dismiss ONLY Google's benign Digital Wellbeing "Take a break / 休息一下" reminder modal.
+// Strictly scoped to the <digital-wellbeing-nudge> component: never touches consent dialogs,
+// confirmation cards, CAPTCHAs, text-only lookalikes, or unrelated dialogs.
+async function dismissWellbeingDialog(){
+  const res=await p.evaluate(()=>{
+    const dialogs=[...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')]
+      .filter(n=>n.getClientRects().length)
+    for(const d of dialogs){
+      if(d.querySelector?.('remy-confirmation-card-v2,iframe[title="reCAPTCHA"]')) continue
+      if(/将任务交给\s*Gemini/.test(String(d.innerText || ""))) continue
+      const nudge=d.querySelector?.('digital-wellbeing-nudge')
+      if(!nudge || !nudge.getClientRects?.().length) continue
+      const text=String(nudge.innerText || "")
+      if(!(/休息一下|Take a break/i.test(text) && /AI 助理|AI assistant/i.test(text))) continue
+      const btns=[...nudge.querySelectorAll('button,[role=button]')].filter(b=>/^(知道了|Got it)$/i.test((b.innerText || "").trim()))
+      if(btns.length===1){ btns[0].click(); return "wellbeing_dismissed" }
+    }
+    return ""
+  })
+  if(res==="wellbeing_dismissed"){
+    await appendEvent("wellbeing_dialog_dismissed")
+    await pause(300)
+    try {
+      await p.waitForFunction(()=>![...document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing')]
+        .some(n=>n.getClientRects().length && getComputedStyle(n).pointerEvents!=="none"),undefined,{timeout:2000})
+    } catch {}
+    return true
+  }
+  return false
+}
 // Dialog text and button labels are inspected locally. Never approve an
 // account-level change or dismiss unrelated dialogs on a shared page.
 async function checkDialog(){
@@ -1183,21 +1671,27 @@ async function checkDialog(){
     const btns=[...d.querySelectorAll('button,[role=button]')]
     const labels=btns.map(b=>b.innerText.trim())
     if(/将任务交给\s*Gemini/.test(text) && labels.includes("继续")) return "consent"
-    if(/休息一下|Take a break/i.test(text) && /AI 助理|AI assistant/i.test(text)){
-      const ok=btns.find(b=>/^(知道了|Got it)$/i.test(b.innerText.trim()))
-      if(ok){ ok.click(); return "wellbeing_dismissed" }
+    const nudge=d.querySelector?.('digital-wellbeing-nudge')
+    if(nudge && nudge.getClientRects?.().length && !d.querySelector?.('remy-confirmation-card-v2,iframe[title="reCAPTCHA"]')){
+      const nt=String(nudge.innerText || "")
+      if(/休息一下|Take a break/i.test(nt) && /AI 助理|AI assistant/i.test(nt)){
+        const ok=[...nudge.querySelectorAll('button,[role=button]')].filter(b=>/^(知道了|Got it)$/i.test((b.innerText || "").trim()))
+        if(ok.length===1){ ok[0].click(); return "wellbeing_dismissed" }
+      }
     }
     return "other"
   })
   if(dialog==="wellbeing_dismissed"){
     await appendEvent("wellbeing_dialog_dismissed")
     await pause(300)
+    try {
+      await p.waitForFunction(()=>![...document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing')]
+        .some(n=>n.getClientRects().length && getComputedStyle(n).pointerEvents!=="none"),undefined,{timeout:2000})
+    } catch {}
     return
   }
   if(dialog==="consent"){
-    await appendEvent("risk_signal",{signal:"gemini_task_consent"})
-    await task.handOff()
-    throw Error("Gemini task consent required")
+    await safeHandOffAndGate("consent","Gemini task consent required")
   }
   if(dialog==="other" && await taskLimitNotice(true)) throw Error(TASK_LIMIT_ERROR)
   if(dialog) await appendEvent("risk_signal",{signal:"unexpected_dialog"})
@@ -1231,13 +1725,20 @@ async function focusEditor(guard){
   check((await guard()).focused,"Lost focus before paste")
 }
 async function clearSelfDraft(trigger="self_paste_rollback"){
+  if(handle?.openedBy==="unknown") return false
   let url=""
   try { url=await p.url() } catch {}
   try {
     const cur=await p.evaluate(sel=>document.querySelector(sel)?.innerText||"",editor)
-    if(cur && cur.trim()) await stashDraft(cur,trigger,{url})
-  } catch {}
-  await clearEditor(p)
+    if(!cur || !cur.trim()) return false
+    const normCur=normalize(cur)
+    const normMsg=normalize(args.message||"")
+    // Only roll back text provably belonging to our attempted paste (never delete unrelated edits).
+    if(!normMsg || (normCur!==normMsg && !normMsg.startsWith(normCur))) return false
+    const stashed=await stashDraft(cur,trigger,{url})
+    if(!stashed) return false
+    return clearEditor(p,normCur)
+  } catch { return false }
 }
 async function pasteMessage(guard,onStart){
   const before=await guard()
@@ -1284,6 +1785,7 @@ async function inspectAttachments(){
   return raw && typeof raw==="object" && "chipCount" in raw ? raw : {chipCount:0,alerts:[],busy:false}
 }
 async function clearAttachments(expectedMax=0){
+  if(handle?.openedBy==="unknown") return false
   try {
     if(expectedMax>0){
       const cur=await inspectAttachments()
@@ -1409,6 +1911,7 @@ async function lateReceipt(prevIds){
   return false
 }
 async function returnToNewChat(){
+  if(handle?.openedBy==="unknown") return false
   try {
     const info=await p.evaluate(()=>{
       const sel='a[href="__BASE_PATH__"], a[href^="__BASE_PATH__?"], button[aria-label*="发起新对话"], button[aria-label*="New chat"], a[aria-label*="发起新对话"], a[aria-label*="New chat"]'
@@ -1444,79 +1947,18 @@ async function closeMenus(){
   }
   await waitOverlaysClear(5000)
 }
-async function readThinkingLevels(){
-  return p.evaluate(()=>{
-    const items=[...document.querySelectorAll('.submenu-container gem-menu-item[role=menuitemradio]')]
-    return items.map((el,index)=>({
-      index,
-      label:(el.querySelector('.label')?.innerText||"").trim(),
-      checked:el.getAttribute('aria-checked')==="true"
-    }))
-  })
-}
-async function ensureHighThinking(s){
-  // Gemini hides thinking_level inside 任务 (Remy) mode and resets it to 低 on reload.
-  // On new conversations (!s.id), verify/upgrade thinking_level to 高 via 对话 mode before switching to 任务.
-  if(s.id || !s.chatToggleName) return null
-  await waitOverlaysClear(5000)
-  if(s.task){
-    await p.click(`loc=role:button[name="${s.chatToggleName}"]`)
-    await checkDialog()
-    await p.waitForFunction(()=>/^(对话|Chat)$/i.test([...document.querySelectorAll('.gem-segmented-button-action[aria-pressed=true]')].find(b=>!b.closest('model-response'))?.innerText.trim()||""),
-      undefined,{timeout:10000})
-    await pause(250)
-  }
-  await p.waitForSelector('[data-test-id=bard-mode-menu-button]',{timeout:15000})
-  if("__MODEL__" && (await state(s.id)).model!=="__MODEL__"){
-    await p.click('[data-test-id=bard-mode-menu-button]')
-    await p.snapshot()
-    await p.click('loc=role:menuitemradio[name*="__MODEL__"]')
-    await p.waitForFunction(()=>document.querySelector('[data-test-id=bard-mode-menu-button]')?.innerText.trim()==="__MODEL__",undefined,{timeout:10000})
-    await waitOverlaysClear(5000)
-  }
-  await p.click('[data-test-id=bard-mode-menu-button]')
-  await p.waitForSelector('[data-test-id=bard-mode-desktop-gem-menu],[role=menu]',{timeout:5000})
-  const hasThinking=await p.evaluate(()=>!!document.querySelector('gem-menu-item[value=thinking_level]'))
-  if(!hasThinking){
-    await closeMenus()
-    await appendEvent("thinking_level_unavailable",{reason:"menu_item_missing"})
-    return null
-  }
-  await p.click('gem-menu-item[value=thinking_level]')
-  await p.waitForSelector('.submenu-container gem-menu-item[role=menuitemradio]',{timeout:5000})
-  const levels=await readThinkingLevels()
-  const high=levels.find(x=>/^(高|High)$/i.test(x.label))
-  const cur=levels.find(x=>x.checked)
-  if(!high){
-    await closeMenus()
-    await appendEvent("thinking_level_unavailable",{reason:"high_option_missing",levels})
-    return null
-  }
-  if(high.checked){
-    await closeMenus()
-    return high.label
-  }
-  await p.click(`.submenu-container gem-menu-item[role=menuitemradio] >> nth=${high.index}`)
-  await waitOverlaysClear(5000)
-  await p.click('[data-test-id=bard-mode-menu-button]')
-  await p.waitForSelector('gem-menu-item[value=thinking_level]',{timeout:5000})
-  await p.click('gem-menu-item[value=thinking_level]')
-  await p.waitForSelector('.submenu-container gem-menu-item[role=menuitemradio]',{timeout:5000})
-  const verified=await readThinkingLevels()
-  const highAfter=verified.find(x=>/^(高|High)$/i.test(x.label))
-  await closeMenus()
-  check(!!highAfter?.checked,"Thinking level high not verified")
-  await appendEvent("thinking_level_set",{from:cur?.label||"unknown",to:highAfter.label})
-  return highAfter.label
-}
 async function send(s) {
   if(!args.id && !s.id && s.draft.trim()){
+    if(handle?.openedBy==="unknown"){
+      throw Error("No idle Gemini tab")
+    }
     const av=await availability()
     const tkey=`${handle?.spaceId??"new"}:${handle?.label??"p1"}`
     const info=await av.trackDraft(tkey,s.draft)
     if(info.stale){
-      await stashDraft(s.draft,info.isAgent?"known_agent_draft":"stale_new_chat_draft",{url:s.url})
-      await clearEditor(p)
+      const stashed=await stashDraft(s.draft,info.isAgent?"known_agent_draft":"stale_new_chat_draft",{url:s.url})
+      if(!stashed) throw Error("No idle Gemini tab")
+      if(!await clearEditor(p,normalize(s.draft))) throw Error("No idle Gemini tab")
       await av.clearDraftTrack(tkey,info.isAgent)
       s=await state(s.id)
     } else {
@@ -1527,20 +1969,15 @@ async function send(s) {
   }
   check((["completed","ready"].includes(s.status) || s.rateLimited || s.fetchFailed) && !s.draft.trim(),"Busy, unresolved or existing draft")
   await checkDialog()
-  let thinkingLevel=null
   for(let modeTry=0;modeTry<2;modeTry++){
     try {
-      if(!s.id && s.chatToggleName){
-        thinkingLevel=await ensureHighThinking(s)
-        s=await state(s.id)
-      }
       if(__TASK_MODE__ && !s.task) {
         check(!s.id,"Existing conversation is not in task mode")
-        await p.click(`loc=role:button[name="${/^chat$/i.test(s.chatToggleName||"")?"Tasks":"任务"}"]`)
+        await p.click('loc=role:button[name="任务"]')
         await checkDialog()
         await p.waitForFunction(()=>!!document.querySelector('.ql-editor[role=textbox]') &&
           (!!document.querySelector('chat-window.is-remy-mode') ||
-           document.querySelector('.gem-segmented-button-action[aria-pressed=true]')?.innerText.trim().match(/^(任务|Tasks?)$/i)),
+           document.querySelector('.gem-segmented-button-action[aria-pressed=true]')?.innerText.trim()==="任务"),
           undefined,{timeout:15000})
         await p.snapshot()
       }
@@ -1556,8 +1993,9 @@ async function send(s) {
         await reloadTab(p,base,"stale_controls_reload",{error:modeErr.message})
         const reloaded=await state(s.id)
         if(reloaded.draft.trim()){
-          await stashDraft(reloaded.draft,"stale_controls_restored_draft",{url:reloaded.url})
-          await clearEditor(p)
+          const stashed=await stashDraft(reloaded.draft,"stale_controls_restored_draft",{url:reloaded.url})
+          if(!stashed) throw Error("No idle Gemini tab")
+          if(!await clearEditor(p,normalize(reloaded.draft))) throw Error("No idle Gemini tab")
         }
         s=await state(s.id)
         check(["completed","ready"].includes(s.status) && !s.draft.trim(),"Busy, unresolved or existing draft")
@@ -1613,6 +2051,7 @@ async function send(s) {
     },button),"Send button is obstructed")
     // A notice left from an earlier refusal must not be taken for the answer to this click.
     if(await taskLimitNotice(true)) throw Error(TASK_LIMIT_ERROR)
+    await checkPageGate(p,handle?.label||"")
     submitting=true
     try { await p.click(button) }
     catch(error){await checkDialog();throw error}
@@ -1626,7 +2065,7 @@ async function send(s) {
     const lastTurn=sent.turns.at(-1)
     check(sent.id && lastTurn?.turn && !prevIds.includes(lastTurn.turn) && matchesMessage(lastTurn.prompt,lastTurn.promptLines,args.message),"Submission uncertain, check history before retry")
     await avSend.clearDraftTrack(`${handle?.spaceId??"new"}:${handle?.label??"p1"}`,true)
-    out({status:"sent",id:sent.id,turn:lastTurn.turn,url:sent.url,typedMs,...(thinkingLevel?{thinkingLevel}:{}),...(attachList.length?{attachCount:attachList.length}:{})})
+    out({status:"sent",id:sent.id,turn:lastTurn.turn,url:sent.url,typedMs,...(attachList.length?{attachCount:attachList.length}:{})})
     return sent
   } catch(error) {
     if(submitting && await refusedUnsent(error,prevIds)){
@@ -1643,13 +2082,259 @@ async function send(s) {
     throw error
   }
 }
+// Strictly fail-closed closed-grammar validator for Gemini Remy sandbox packaging commands.
+// Only approves simple workspace file/archive command chains (no pipes, redirects, variables,
+// subshell substitution, or arbitrary code execution) confined to /working_dir/c_<cid>.
+function validateSafeSandboxCard(cardText,cmdText,cid){
+  const full=String(cardText||"").trim()
+  const cmd=String(cmdText||"").trim()
+  if(!full || !cmd || !cid || !/^[a-zA-Z0-9_-]+$/.test(cid)) return {ok:false,reason:"empty_card_or_cmd"}
+  if(cmd.length>4000) return {ok:false,reason:"cmd_too_long"}
+  if(!/(?:^|\n)\s*(?:运行命令|Run command|Execute command)(?=\s|$)/i.test(full)) return {ok:false,reason:"not_run_command"}
+  const cwdM=full.match(/(?:^|\n)\s*(?:Cwd|Working directory)\s*:\s*(\/working_dir\/c_([a-zA-Z0-9_-]+)(?:\/[a-zA-Z0-9_.-]+)*)\s*(?:\n|$)/i)
+  if(!cwdM || cwdM[2]!==cid || /(?:^|\/)\.\.(?:\/|$)/.test(cwdM[1])) return {ok:false,reason:"cwd_mismatch"}
+  for(const m of full.matchAll(/\/working_dir\/c_([a-zA-Z0-9_-]+)/g)){
+    if(m[1]!==cid) return {ok:false,reason:"cross_cid_path"}
+  }
+  if(/(?:^|\n)\s*(?:\.\.\.|…)\s*(?:\n|$)/.test(cmd) || /(?:展开文字|显示更多|查看全部|Show more|See more)/i.test(full))
+    return {ok:false,reason:"truncated_card"}
+  // Closed shell syntax: forbid pipes, redirects, variable/command expansion, backgrounding, quotes/escapes, semicolons, globs.
+  if(/[|`$<>\\'";*?~!]/.test(cmd) || /(?<!&)&(?!&)/.test(cmd) || /&&&/.test(cmd) || /\r|\n/.test(cmd))
+    return {ok:false,reason:"disallowed_shell_syntax"}
+  const ownPrefix=`/working_dir/c_${cid}`
+  const allowedFlags={
+    cd:new Set([]),
+    mkdir:new Set(["-p"]),
+    rm:new Set(["-f"]),
+    zip:new Set(["-j","-r","-q","-0","-1","-9","-X","-v"]),
+    unzip:new Set(["-l","-t","-q"]),
+    ls:new Set(["-l","-a","-la","-lh","-1"]),
+    find:new Set(["-maxdepth","-type","-name"]),
+    wc:new Set(["-l","-c","-w"]),
+    sha256sum:new Set([]),
+    md5sum:new Set([]),
+    stat:new Set([]),
+    file:new Set([]),
+    du:new Set(["-h","-s","-sh"]),
+    pwd:new Set([])
+  }
+  const safeToken=/^[a-zA-Z0-9_./:=,@+-]+$/
+  const safePath=tok=>{
+    if(tok.includes("..")) return false
+    if(tok.startsWith("/")) return tok===ownPrefix || tok.startsWith(ownPrefix+"/")
+    return true
+  }
+  const normAbs=p=>p.replace(/\/+/g,"/").replace(/\/$/,"")
+  // Allow simple "(cmd1 && cmd2) && cmd3" subshell grouping with balanced parentheses only.
+  let depth=0
+  for(const ch of cmd){
+    if(ch==="(") depth++
+    else if(ch===")"){ depth--; if(depth<0) return {ok:false,reason:"unbalanced_parens"} }
+  }
+  if(depth!==0) return {ok:false,reason:"unbalanced_parens"}
+  const flat=cmd.replace(/[()]/g," ").trim()
+  const segments=flat.split(/\s*&&\s*/).map(s=>s.trim()).filter(Boolean)
+  if(!segments.length || segments.length>12) return {ok:false,reason:"invalid_segment_count"}
+  let hasZipCreation=false
+  const createdAbsAt=new Map()
+  const rmChecks=[]
+  for(let idx=0;idx<segments.length;idx++){
+    const toks=segments[idx].split(/\s+/).filter(Boolean)
+    if(!toks.length) return {ok:false,reason:"empty_segment"}
+    const bin=toks[0]
+    const flags=allowedFlags[bin]
+    if(!flags) return {ok:false,reason:"disallowed_binary"}
+    const argsList=toks.slice(1)
+    for(const t of argsList){
+      if(!safeToken.test(t)) return {ok:false,reason:"unsafe_token"}
+      if(t.startsWith("-")){
+        if(!flags.has(t)) return {ok:false,reason:"disallowed_flag"}
+      } else {
+        if(!safePath(t)) return {ok:false,reason:"path_outside_sandbox"}
+      }
+    }
+    const posArgs=argsList.filter(t=>!t.startsWith("-"))
+    if(bin==="cd" && posArgs.length!==1) return {ok:false,reason:"invalid_cd_target"}
+    if(bin==="unzip" && !argsList.some(t=>t==="-l" || t==="-t")) return {ok:false,reason:"unzip_must_be_readonly"}
+    if(bin==="rm"){
+      if(!posArgs.length || !posArgs.every(t=>t.startsWith(ownPrefix+"/") && /\.zip$/i.test(t))) return {ok:false,reason:"unsafe_rm_target"}
+      for(const t of posArgs) rmChecks.push({path:normAbs(t),idx})
+    }
+    if(bin==="zip"){
+      if(posArgs.length<2 || !/\.zip$/i.test(posArgs[0])) return {ok:false,reason:"invalid_zip_args"}
+      hasZipCreation=true
+      if(posArgs[0].startsWith(ownPrefix+"/")) createdAbsAt.set(normAbs(posArgs[0]),idx)
+    }
+  }
+  if(!hasZipCreation) return {ok:false,reason:"no_archive_creation"}
+  for(const r of rmChecks){
+    const zipIdx=createdAbsAt.get(r.path)
+    if(zipIdx===undefined || zipIdx<=r.idx) return {ok:false,reason:"rm_target_not_recreated_after"}
+  }
+  return {ok:true,cwd:cwdM[1]}
+}
+async function tryAutoApproveSafe(s,turn){
+  if(args.action!=="wait" || !args.autoApproveSafe) return null
+  if(s.status!=="needs_input" || !s.id || (args.id && s.id!==args.id)) return null
+  const last=s.turns.at(-1)
+  if(!last || last.turn!==turn || !last.activeConfCard) return null
+  await dismissWellbeingDialog()
+  const cids=last.containerIds || (turn?[turn]:[])
+  const inspectCard=()=>p.evaluate(ids=>{
+    const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+    const isConfAction=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+    const isApprove=b=>isVisible(b) && !b.disabled && /^(?:允许|Allow)$/i.test((b.innerText || "").trim())
+    const isExpand=b=>isVisible(b) && !b.disabled && /^(?:展开文字|展开|显示更多|查看全部|Show more|Expand|See more)$/i.test((b.innerText || "").trim())
+    if(document.querySelector('iframe[title="reCAPTCHA"]') || [...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')].some(n=>n.getClientRects().length))
+      return {ok:false,reason:"modal_or_captcha"}
+    const roots=ids.length ? [...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)) : [...document.querySelectorAll('.conversation-container')].slice(-1)
+    const active=[]
+    for(const r of roots){
+      const resp=r.querySelector('model-response')
+      if(!resp) continue
+      for(const c of resp.querySelectorAll('remy-confirmation-card-v2')){
+        if([...c.querySelectorAll('button')].some(b=>isConfAction(b) && !b.disabled)) active.push(c)
+      }
+    }
+    if(active.length!==1) return {ok:false,reason:active.length===0?"no_active_card":"multiple_active_cards"}
+    const card=active[0]
+    const expBtns=[...card.querySelectorAll('button')].filter(isExpand)
+    if(expBtns.length){
+      expBtns[0].click()
+      return {ok:true,expanded:true}
+    }
+    const okBtns=[...card.querySelectorAll('button')].filter(isApprove)
+    if(okBtns.length!==1) return {ok:false,reason:"ambiguous_approve_button"}
+    const cardText=(card.innerText || "").trim()
+    const stripped=cardText
+      .split("\n")
+      .map(l=>l.trim())
+      .filter(l=>l &&
+        !/^(?:运行命令|Run command|Execute command|不允许|允许|Allow|Don['’]t allow|Deny|Reject|正在等待你输入)$/i.test(l) &&
+        !/^(?:Cwd|Working directory)\s*:\s*\/working_dir\/c_[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)*$/i.test(l) &&
+        !/^This action has been flagged as potentially unsafe\.?$/i.test(l) &&
+        !/^请审核你认为可能敏感的操作和信息[。.]?(?:\s*了解相关风险)?$/.test(l)
+      )
+      .join("\n")
+    const codeBlocks=[...card.querySelectorAll('pre,code')].map(n=>(n.innerText || "").trim()).filter(Boolean)
+    // Fail closed if code blocks do not account for the entire non-chrome command text.
+    if(codeBlocks.length && codeBlocks.join("\n")!==stripped) return {ok:false,reason:"unaccounted_card_text"}
+    const cmdText=stripped
+    return {ok:true,expanded:false,cardText,cmdText}
+  },cids)
+  let info=await inspectCard()
+  if(!info || !info.ok) return null
+  if(info.expanded){
+    await pause(350)
+    info=await inspectCard()
+    if(!info || !info.ok || info.expanded) return null
+  }
+  const cardHash=(await hashText(info.cardText)).slice(0,16)
+  if(Array.isArray(args.approvedCardHashes) && args.approvedCardHashes.includes(cardHash)){
+    await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:"duplicate_card_hash"})
+    return null
+  }
+  const verdict=validateSafeSandboxCard(info.cardText,info.cmdText,s.id)
+  if(!verdict.ok){
+    await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:verdict.reason,cmdLen:info.cmdText.length})
+    return null
+  }
+  // Kernel-atomic (O_CREAT|O_EXCL "wx") pre-click reservation per (job, cardHash) and slot 0..maxApprovals-1:
+  // zero read-modify-write races across concurrent workers and durable even against post-click SIGKILL.
+  const maxApprovals=Math.max(1,Number(args.autoApproveMax||3))
+  const safeKey=String(args.job || s.id).replace(/[^a-zA-Z0-9_-]/g,"_").slice(0,80)
+  {
+    const fs=await import("node:fs/promises")
+    const dir=(await stateDir())+"/approvals"
+    await fs.mkdir(dir,{recursive:true,mode:0o700})
+    const claimExclusive=async(filePath,body)=>{
+      let fh=null
+      try {
+        fh=await fs.open(filePath,"wx",0o600)
+        await fh.writeFile(body,"utf8")
+        await fh.sync()
+        return true
+      } catch(e) {
+        if(e?.code==="EEXIST") return false
+        throw e
+      } finally { if(fh) await fh.close() }
+    }
+    const hashFile=`${dir}/${safeKey}-h-${cardHash}.lock`
+    const payload=JSON.stringify({job:args.job||null,cid:s.id,turn,cardHash,at:Date.now()})
+    if(!await claimExclusive(hashFile,payload)){
+      await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:"ledger_duplicate_hash"})
+      return null
+    }
+    let slotClaimed=false
+    for(let slot=0;slot<maxApprovals;slot++){
+      if(await claimExclusive(`${dir}/${safeKey}-s-${slot}.lock`,payload)){ slotClaimed=true; break }
+    }
+    if(!slotClaimed){
+      await fs.unlink(hashFile).catch(()=>{})
+      await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:"ledger_cap_reached"})
+      return null
+    }
+  }
+  const clicked=await p.evaluate(({ids,expectedText,expectedPath})=>{
+    if(location.pathname!==expectedPath) return {ok:false,reason:"path_changed"}
+    if(document.querySelector('iframe[title="reCAPTCHA"]') || [...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')].some(n=>n.getClientRects().length))
+      return {ok:false,reason:"modal_or_captcha"}
+    const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
+    const isConfAction=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
+    const isApprove=b=>isVisible(b) && !b.disabled && /^(?:允许|Allow)$/i.test((b.innerText || "").trim())
+    const roots=ids.length ? [...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)) : [...document.querySelectorAll('.conversation-container')].slice(-1)
+    const active=[]
+    for(const r of roots){
+      const resp=r.querySelector('model-response')
+      if(!resp) continue
+      for(const c of resp.querySelectorAll('remy-confirmation-card-v2')){
+        if([...c.querySelectorAll('button')].some(b=>isConfAction(b) && !b.disabled)) active.push(c)
+      }
+    }
+    if(active.length!==1) return {ok:false,reason:"card_changed"}
+    const card=active[0]
+    if((card.innerText || "").trim()!==expectedText) return {ok:false,reason:"card_text_changed"}
+    const okBtns=[...card.querySelectorAll('button')].filter(isApprove)
+    if(okBtns.length!==1) return {ok:false,reason:"button_changed"}
+    okBtns[0].click()
+    return {ok:true}
+  },{ids:cids,expectedText:info.cardText,expectedPath:new URL(s.url).pathname})
+  if(!clicked || !clicked.ok){
+    await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:clicked?.reason||"click_aborted"})
+    return null
+  }
+  // Immediately stream durable approval proof to parent scheduler before post-click waiting.
+  console.log("APPROVED "+JSON.stringify({id:s.id,previousTurn:turn,cardHash}))
+  await appendEvent("remy_confirm_approved",{turn,cardHash,cwd:verdict.cwd,cmdLen:info.cmdText.length})
+  let cur=s
+  for(let i=0;i<12;i++){
+    await pause(1000)
+    await checkPageGate(p,handle?.label||"")
+    cur=await state(s.id)
+    const latest=cur.turns.at(-1)
+    const prev=cur.turns.length>=2 ? cur.turns.at(-2) : null
+    if(latest && prev && prev.turn===turn && prev.resolvedConfCard && latest.turn!==turn && /^(?:允许|Allow)$/i.test(String(latest.prompt||"").trim())){
+      return {id:cur.id,url:cur.url,status:"generating",mode:cur.task?"任务":"对话",model:cur.model,turn:latest.turn,
+        approved:true,adoptedTurn:true,previousTurn:turn,cardHash}
+    }
+    if(latest && latest.turn===turn && !latest.activeConfCard && (latest.resolvedConfCard || cur.status==="generating")){
+      if(i>=3) break
+    }
+  }
+  const latest=cur.turns.at(-1)
+  if(latest && latest.turn===turn && !latest.activeConfCard){
+    return {id:cur.id,url:cur.url,status:"generating",mode:cur.task?"任务":"对话",model:cur.model,turn,
+      approved:true,awaitingApproveTurn:true,previousTurn:turn,cardHash}
+  }
+  return null
+}
 async function run(){
   if(["list","all"].includes(args.action)){
     const chats=await list()
     const original=args.action==="all" ? await state(null) : null
     if(args.action==="all") for(const chat of chats){
       try { Object.assign(chat,report(await open(chat.id))) }
-      catch(e){chat.status="unknown";chat.error=e.message;if(/control|ownership|verified|verification/i.test(e.message)) throw e}
+      catch(e){chat.status="unknown";chat.error=e.message;if(e.gate || /control|ownership|verified|verification|consent/i.test(e.message)) throw e}
     }
     if(args.action==="all" && original.status==="completed" && chats.some(c=>c.id===original.id)) await open(original.id)
     return {scope:"loaded_sidebar",chats}
@@ -1659,8 +2344,12 @@ async function run(){
     // so a chat with our text that the queue does not know can only come from that click.
     for(const end=Date.now()+args.wait*1000;;){
       let s
-      try { s=await state(null) }
+      try {
+        await checkPageGate(p,handle?.label||"")
+        s=await state(null)
+      }
       catch(e) {
+        if(e.gate) throw e
         if(isHungError(e) || Date.now()>=end) throw e      // Otherwise the page is just changing.
         await pause(3000)
         continue
@@ -1672,55 +2361,320 @@ async function run(){
       await pause(3000)
     }
   }
-  let s=args.reuse && existing ? await state(args.id) : await open(args.id)
+  let s
+  if(args.reuse && existing){
+    await checkPageGate(p,handle?.label||"")
+    s=await state(args.id)
+  } else {
+    s=await open(args.id)
+  }
   if(args.action==="send") s=await send(s)
   const turn=args.turn||s.turns.at(-1)?.turn
+  if(args.action==="wait" && args.adoptApprovedTurn && turn && s.turns.at(-1)?.turn!==turn){
+    const latest=s.turns.at(-1)
+    const prev=s.turns.length>=2 ? s.turns.at(-2) : null
+    if(latest && prev && prev.turn===turn && prev.resolvedConfCard && /^(?:允许|Allow)$/i.test(String(latest.prompt||"").trim())){
+      return {id:s.id,url:s.url,status:"generating",mode:s.task?"任务":"对话",model:s.model,turn:latest.turn,
+        adoptedTurn:true,previousTurn:turn}
+    }
+  }
   const end=Date.now()+args.wait*1000
   while(true){
     check(!turn || s.turns.at(-1)?.turn===turn,"Latest turn changed, use read")
     if(!args.wait || ["completed","error","needs_input"].includes(s.status) || Date.now()>=end) break
     await pause(1500)
+    await checkPageGate(p,handle?.label||"")
     s=await state(s.id)
+  }
+  if(args.action==="wait" && args.autoApproveSafe && s.status==="needs_input"){
+    const approvedRes=await tryAutoApproveSafe(s,turn)
+    if(approvedRes) return approvedRes
   }
   // The page fills in piece by piece after a switch: the opening statement first, the agents
   // and the final answer seconds later. Do not call it running on that first piece alone.
   for(let i=0;i<10 && s.awaitingFinal && !["send","all"].includes(args.action);i++){
     await pause(1000)
+    await checkPageGate(p,handle?.label||"")
     s=await state(s.id)
   }
-  if(args.action==="read"){await expand(false);s=await state(s.id)}
+  if(args.action==="read"){await expand(false);await checkPageGate(p,handle?.label||"");s=await state(s.id)}
   if(args.action==="wait" && s.status==="completed"){
     // The page fills in piece by piece after a switch. Believe "completed" only if it holds.
     await pause(1500)
+    await checkPageGate(p,handle?.label||"")
     s=await state(s.id)
   }
   for(let i=0;i<20 && s.status==="completed" && s.turns.at(-1)?.filePending && args.action!=="all";i++){
     await pause(1000)
+    await checkPageGate(p,handle?.label||"")
     s=await state(s.id)
   }
   for(let i=0;i<10 && s.fetchFailed && args.action!=="all";i++){
     await pause(1000)
+    await checkPageGate(p,handle?.label||"")
     s=await state(s.id)
   }
   if(args.action!=="all") s=await ensureJsonCodeView(s,turn)
+  const canDownloadTarget=(st)=>{
+    const dlMatch=turn ? st.turns.find(t=>t.turn===turn) : st.turns.at(-1)
+    if(!dlMatch || dlMatch.activeConfCard || dlMatch.resolvedConfCard || dlMatch.error) return null
+    const isLatest=dlMatch===st.turns.at(-1)
+    if(isLatest ? st.status!=="completed" : !dlMatch.done) return null
+    return dlMatch
+  }
+  const boundaryKey=(m)=>!m?"":[
+    (m.activeContainerIds||m.containerIds||(m.turn?[m.turn]:[])).join(","),
+    m.resolvedCardCount||0,
+    m.resolvedSig||""
+  ].join("|")
+  const verifyStateIdentity=()=>{
+    if(args.id) check(s.id===args.id,"Unexpected conversation")
+    if(turn) check(s.turns.at(-1)?.turn===turn,"Latest turn changed, use read")
+  }
+  const assertLiveDownload=async(strict=true)=>{
+    const abort=async()=>{
+      if(!strict) s=await state(s.id)
+      const err=Error("Conversation not completed")
+      err.downloadAbort=true
+      if(!strict) err.downloadInvalidated=true
+      throw err
+    }
+    s=await state(s.id)
+    if(!canDownloadTarget(s)) await abort()
+    try { verifyStateIdentity() }
+    catch(e){ e.downloadAbort=true; throw e }
+    return {state:s,abort}
+  }
+  let verifiedAtomic=false
   if(args.action==="download"){
     check(!!args.downloadDir,"Missing download directory")
-    check(s.status==="completed" || (turn && s.turns.some(t=>t.turn===turn && t.done)),"Conversation not completed")
-    s._downloadReport=await downloadArtifacts(s,turn,args.downloadDir,args.downloadName||"")
+    check(!!canDownloadTarget(s),"Conversation not completed")
+    await assertLiveDownload(true)
+    const startBoundary=boundaryKey(canDownloadTarget(s))
+    const dlRep=await downloadArtifacts(s,turn,args.downloadDir,args.downloadName||"",()=>assertLiveDownload(true))
+    await assertLiveDownload(true)
+    check(boundaryKey(canDownloadTarget(s))===startBoundary,"Conversation not completed")
+    s._downloadReport=dlRep
+    verifiedAtomic=true
   } else if(args.downloadDir && s.status==="completed"){
-    const match=turn ? s.turns.find(t=>t.turn===turn) : s.turns.at(-1)
-    if(match?.artifacts?.length){
-      s._downloadReport=await downloadArtifacts(s,turn,args.downloadDir,args.downloadName||"")
+    if(canDownloadTarget(s)?.artifacts?.length){
+      try {
+        await assertLiveDownload(false)
+        const startBoundary=boundaryKey(canDownloadTarget(s))
+        const dlRep=await downloadArtifacts(s,turn,args.downloadDir,args.downloadName||"",()=>assertLiveDownload(false))
+        s=await state(s.id)
+        verifyStateIdentity()
+        const endMatch=canDownloadTarget(s)
+        if(endMatch && boundaryKey(endMatch)===startBoundary) s._downloadReport=dlRep
+        verifiedAtomic=true
+      } catch(e) {
+        if(!e?.downloadInvalidated) throw e
+        s=await state(s.id)
+        verifyStateIdentity()
+        verifiedAtomic=true
+      }
     }
+  }
+  // Repeat live identity & confirmation check atomically right before reporting (P0-11).
+  if(!verifiedAtomic && args.action!=="all" && (args.id || s.id || turn)){
+    s=await state(s.id)
+    verifyStateIdentity()
   }
   if(args.action==="send" && !args.wait && args.attachments?.length && s.id) await returnToNewChat()
   return report(s,args.action==="read")
 }
+async function scanSidebar(){
+  const spaces=(await listTaskSpaces()).filter(x=>x.profileId===profileId)
+  const matches=x=>x.recentTabTitles?.some(t=>/Google Gemini|gemini\.google\.com/i.test(t))
+  const managed=new Set(args.knownSpaces||[])
+  const candidates=spaces.filter(x=>matches(x)||managed.has(x.name)||x.name?.startsWith("Gemini-")||x.id===args.preferred)
+  const idle=candidates.filter(x=>x.ownership==="user")
+  const {hung,markHung,recent,now}=await availability()
+  const stats={candidates:candidates.length,eligible:idle.length}
+  if(!idle.length){
+    diagnostic={...stats,reason:"no_control"}
+    return {status:"failed",error:"No idle Gemini tab",sidebarReady:false,diagnostic}
+  }
+  const rank=x=>(matches(x)?0:4)+(x.id===args.preferred?0:1)
+  const entry=idle.filter(x=>!(recent[x.id]?.until>now))
+    .sort((a,b)=>(recent[a.id]?.at||0)-(recent[b.id]?.at||0)||rank(a)-rank(b))[0]
+    || [...idle].sort((a,b)=>(recent[a.id]?.at||0)-(recent[b.id]?.at||0)||rank(a)-rank(b))[0]
+  if(!args.reuse){
+    const fs=await import("node:fs/promises")
+    await fs.writeFile((await stateDir())+"/held-space",JSON.stringify({space:entry.id,action:args.action,pid:args.clientPid,at:Date.now()/1000}),{mode:0o600})
+  }
+  console.log("CLAIMED "+JSON.stringify(entry.id))
+  task=await claimTaskSpace(entry.id)
+  handle={spaceId:entry.id}
+  const allTabs=await task.tabs()
+  const sorryTabCount=allTabs.filter(t=>SORRY_URL_RE.test(String(t.url||""))).length
+  const tabs=allTabs.filter(t=>t.label && t.url.startsWith(base) &&
+    /^__BASE_PATH_RE__(?:\/[a-zA-Z0-9_-]+)?$/.test(new URL(t.url).pathname))
+    .filter(t=>!hung[`${entry.id}:${t.label}`])
+    .sort((a,b)=>(a.openedBy==="unknown"?1:0)-(b.openedBy==="unknown"?1:0))
+  if(!tabs.length && sorryTabCount>0){
+    await safeHandOffAndGate("verification","Google verification required",{sorryTabCount})
+  }
+  const tracked=Array.isArray(args.trackedCids)?args.trackedCids:null
+  let lastErr="No healthy Gemini tab for sidebar scan"
+  for(const t of tabs){
+    p=t.page
+    const tkey=`${entry.id}:${t.label}`
+    let raw
+    try {
+      const dest=new URL(await p.url())
+      if(dest.pathname.startsWith("/sorry/")){
+        await safeHandOffAndGate("verification","Google verification required",{url:dest.origin+dest.pathname,tab:t.label})
+      }
+      raw=await p.evaluate(trackedList=>{
+        if(location.pathname.startsWith("/sorry/") || document.querySelector('iframe[title="reCAPTCHA"]')){
+          return {gate:"verification"}
+        }
+        const consent=[...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')]
+          .some(d=>{
+            if(!d.getClientRects().length) return false
+            const txt=String(d.innerText||"")
+            const labels=[...d.querySelectorAll('button,[role=button]')].map(b=>(b.innerText||"").trim())
+            return /将任务交给\s*Gemini/.test(txt) && labels.includes("继续")
+          })
+        if(consent) return {gate:"consent"}
+        const account=document.querySelector('a[gem-open-account-menu]')?.innerText || ""
+        const verified=!!account.trim() && __ACCOUNT_MATCH__.every(x=>account.includes(x))
+        if(!verified){
+          return {originOk:location.origin===new URL("__BASE_URL__").origin,verified:false}
+        }
+        const visible=el=>{
+          if(!el || !el.getClientRects().length) return false
+          const r=el.getBoundingClientRect()
+          if(r.width<=0 || r.height<=0) return false
+          if(typeof el.checkVisibility==="function"){
+            return el.checkVisibility({opacityProperty:true,visibilityProperty:true})
+          }
+          const cs=getComputedStyle(el)
+          return cs.visibility==="visible" && Number(cs.opacity||"1")>0
+        }
+        const sp=document.querySelector('[data-test-id="loading-content-spinner"]')
+        const sidebarLoading=visible(sp)
+        const nodes=[...document.querySelectorAll('gem-nav-list-item[data-test-id="conversation"]')]
+        const idRe=/^[a-zA-Z0-9_-]+$/
+        const trackedSet=Array.isArray(trackedList)?new Set(trackedList):null
+        const items=Object.create(null)
+        let visibleItems=0,hasAnyBadge=false,totalItems=0
+        for(const n of nodes){
+          totalItems++
+          if(!visible(n)) continue
+          visibleItems++
+          const attrRaw=n.getAttribute("data-conversation-id")||""
+          const attrCid=attrRaw.startsWith("c_")?attrRaw.slice(2):attrRaw
+          const a=n.querySelector('a[href^="__BASE_PATH__/"]')
+          let linkCid=""
+          if(a){
+            try {
+              const u=new URL(a.href,location.origin)
+              if(u.origin===location.origin && /^__BASE_PATH_RE__\/[a-zA-Z0-9_-]+$/.test(u.pathname)){
+                linkCid=u.pathname.slice("__BASE_PATH__/".length)
+              }
+            } catch {}
+          }
+          if(attrCid && linkCid && attrCid!==linkCid) continue
+          const cid=attrCid||linkCid
+          if(!cid || !idRe.test(cid)) continue
+          if(trackedSet && !trackedSet.has(cid)) continue
+          const badge=n.querySelector("remy-goal-status-badge")
+          let st="idle"
+          if(badge){
+            const visHit=sel=>[...badge.querySelectorAll(sel)].some(visible)
+            const isRun=visHit('.badge-icon.in-progress, .badge-icon.spinning, mat-icon[fonticon="progress_activity"], mat-icon[data-mat-icon-name="progress_activity"], mat-progress-spinner, [role="progressbar"]')
+            const isInput=visHit('.badge-icon.needs-input, mat-icon[fonticon="flag"], mat-icon[data-mat-icon-name="flag"]')
+            const isUnread=visHit('.badge-icon.unread')
+            const hasOther=visHit('.badge-icon, mat-icon')
+            const hits=Number(isRun)+Number(isInput)+Number(isUnread)
+            if(hits>0) hasAnyBadge=true
+            if(hits>1) st="unknown"
+            else if(isRun) st="running"
+            else if(isInput) st="needs_input"
+            else if(isUnread) st="unread"
+            else if(hasOther) { st="unknown"; hasAnyBadge=true }
+          }
+          if(items[cid] && items[cid].state!==st) items[cid]={state:"unknown"}
+          else items[cid]={state:st}
+        }
+        const path=location.pathname
+        const rawActive=path.startsWith("__BASE_PATH__/")?path.slice("__BASE_PATH__/".length).split("/")[0]:""
+        const activeCid=(idRe.test(rawActive) && (!trackedSet || trackedSet.has(rawActive)))?rawActive:""
+        return {
+          originOk:location.origin===new URL("__BASE_URL__").origin && path.startsWith("__BASE_PATH__"),
+          verified:true,
+          sidebarLoading,
+          sidebarReady:totalItems>0 && visibleItems>0,
+          totalItems,
+          visibleItems,
+          hasAnyBadge,
+          activeCid,
+          items
+        }
+      },tracked)
+    } catch(e) {
+      if(e.gate) throw e
+      if(isHungError(e)){
+        await markHung(tkey,true)
+        lastErr=e.message
+        continue
+      }
+      lastErr=e.message
+      continue
+    }
+    if(raw?.gate==="verification"){
+      await safeHandOffAndGate("verification","Google verification required",{tab:t.label})
+    }
+    if(raw?.gate==="consent"){
+      await safeHandOffAndGate("consent","Gemini task consent required",{tab:t.label})
+    }
+    if(!raw?.originOk || !raw?.verified){
+      lastErr="Gemini account not verified"
+      continue
+    }
+    if(!raw.sidebarReady){
+      lastErr="Sidebar not ready"
+      continue
+    }
+    handle.label=t.label
+    handle.openedBy=t.openedBy
+    return {
+      status:"ok",
+      accountVerified:true,
+      sidebarReady:true,
+      sidebarLoading:!!raw.sidebarLoading,
+      totalItems:raw.totalItems||0,
+      visibleItems:raw.visibleItems||0,
+      hasAnyBadge:!!raw.hasAnyBadge,
+      activeCid:raw.activeCid||"",
+      sorryTabCount,
+      items:raw.items||{},
+      diagnostic:{...stats,reason:"scanned",scannedTab:t.label}
+    }
+  }
+  diagnostic={...stats,reason:"no_healthy_tab",sorryTabCount}
+  return {status:"failed",error:lastErr,sidebarReady:false,sorryTabCount,diagnostic}
+}
 let submitting=false
-try {await acquire();out(await run())} catch(e){
+try {
+  const diskGate=args.action==="diagnose"?null:await checkDiskGate()
+  if(diskGate){
+    const msg=diskGate==="verification"?"Google verification required":"Gemini task consent required"
+    out({status:"failed",error:msg,gate:diskGate,preExistingGate:true,submitting:false})
+  } else if(args.action==="scan_sidebar"){
+    out(await scanSidebar())
+  } else {
+    await acquire()
+    out(await run())
+  }
+} catch(e){
   if(!submitting && existing && !args.reuse && handle?.label && isHungError(e)){
     const av=await availability()
     await av.markHung(`${handle.spaceId}:${handle.label}`)
-    await av.record("hung",handle.spaceId,{matched:1,eligible:diagnostic?.eligible})
+    if(handle.openedBy!=="unknown"){
+      await av.record("hung",handle.spaceId,{matched:1,eligible:diagnostic?.eligible})
+    }
   }
-  out({status:"failed",error:e.message,submitting,...(e.message===TASK_LIMIT_ERROR?{rateLimited:true}:{}),diagnostic})}
+  out({status:"failed",error:e.message,submitting,...(e.gate?{gate:e.gate,handOffOk:!!e.handOffOk}:{}),...(e.message===TASK_LIMIT_ERROR?{rateLimited:true}:{}),diagnostic})}

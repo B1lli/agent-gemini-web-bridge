@@ -17,7 +17,7 @@ let state
 async function test(action,patch={},options={}){
  state={url:base+'/'+sid,verified:true,task:true,model:'Neon',turns:[{turn:'one',answer:'reply',done:true}],draft:'',...patch}
  let output
- await fn(()=>[profile],()=>{created++;return task},{space:'X',id:sid,action,wait:0,...options},{log:v=>output=JSON.parse(v.slice(7))},()=>options.reuse?[{name:'X',profileId:profile.id,ownership:'agent'}]:[],()=>task)
+ await fn(()=>[profile],()=>{created++;return task},{space:'X',id:sid,action,wait:0,...options},{log:v=>{if(v.startsWith('RESULT '))output=JSON.parse(v.slice(7))}},()=>options.reuse?[{name:'X',profileId:profile.id,ownership:'agent'}]:[],()=>task)
  return output
 }
 for(const [name,patch,action,expected] of [
@@ -42,6 +42,7 @@ console.log('PASS read/status/list')
 p.url=()=> 'https://www.google.com/sorry/index'
 assert.equal((await test('send')).error,'Google verification required')
 assert.equal(handed,1)
+fs.rmSync(process.env.HOME+'/.local/state/gemini-ego/monitor-gate.json',{force:true})
 console.log('PASS captcha handoff')
 p.url=()=>base+'/chat'
 const reused=new (async()=>{}).constructor('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace',source)
@@ -95,6 +96,7 @@ async function editorCase(dialog,afterClick=false,timeout=false,fault=null){
       if(code.includes('const labels='))return afterClick&&!sends?null:dialog
       if(code.includes("Another")||code.includes("activeElement"))return true
       if(code.includes("elementFromPoint"))return {x:1,y:1}
+      if(code.includes("innerText"))return draft
       return false
     },
     mouse:{move(){}},
@@ -113,7 +115,7 @@ async function editorCase(dialog,afterClick=false,timeout=false,fault=null){
   }
   const execute=new (async()=>{}).constructor('profiles','createTaskSpace','args','console','listTaskSpaces','setTimeout',source)
   await execute(()=>[profile],()=>({spaceId:1,page:()=>page,handOff(){handoffs++}}),
-    {space:"test",id:"",action:"send",message,wait:0},{log:r=>output=JSON.parse(r.slice(7))},()=>[],(cb,ms)=>{if(pastes)events.push(ms);cb()})
+    {space:"test",id:"",action:"send",message,wait:0},{log:r=>{if(r.startsWith("RESULT "))output=JSON.parse(r.slice(7))}},()=>[],(cb,ms)=>{if(pastes)events.push(ms);cb()})
   return {output,draft,focus,sends,handoffs,message,pastes,events}
 }
 const sent=await editorCase(null)
@@ -122,11 +124,13 @@ assert.equal(sent.message,sent.draft)
 assert.equal(sent.focus,2)
 assert.equal(sent.sends,1)
 for(const late of [false,true]){
+ fs.rmSync(process.env.HOME+'/.local/state/gemini-ego/monitor-gate.json',{force:true})
  const test=await editorCase("consent",late)
  assert.equal(test.handoffs,1)
  assert.equal(test.sends,Number(late))
  assert.equal(test.output.error,"Gemini task consent required")
 }
+fs.rmSync(process.env.HOME+'/.local/state/gemini-ego/monitor-gate.json',{force:true})
 assert.equal((await editorCase("other")).sends,0)
 assert.equal((await editorCase("wellbeing_dismissed")).sends,1)
 const late=await editorCase(null,false,true)
@@ -295,11 +299,12 @@ async function rollbackCase(preExistingDraft){
       if(code.includes("const labels="))return null
       if(code.includes("Another")||code.includes("activeElement"))return true
       if(code.includes("elementFromPoint"))return {x:1,y:1}
+      if(code.includes("innerText"))return draft
       return false
     },
     mouse:{move(){}},
     click(sel){if(sel.includes("ql-editor"))focus++},
-    keyboard:{paste(){draft="truncated"}}
+    keyboard:{paste(){draft="full expected"}}
   }
   const exec=new (async()=>{}).constructor('profiles','createTaskSpace','args','console','listTaskSpaces','setTimeout',source)
   await exec(()=>[profile],()=>({spaceId:1,page:()=>page,handOff(){}}),
@@ -441,7 +446,7 @@ async function autoRefreshCase(mode){
     },
     mouse:{move(){}},
     click(sel){
-      if(/name="(任务|Tasks)"/.test(sel)){
+      if(sel.includes('name="任务"')){
         if(!refreshed) throw Error('page.click timed out after 3004ms: Locator loc=role:button[name="任务"] matched 0 elements')
         curTask=true
       } else if(sel.includes("ql-editor")) focus++
@@ -453,7 +458,7 @@ async function autoRefreshCase(mode){
   const space={id:600+mode.length,name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}
   const exec=new (async()=>{}).constructor('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)
   await exec(()=>[profile],()=>assert.fail("new space"),{action:"send",id:"",message:"hello-"+mode,wait:0,job:"job-"+mode,project:"proj-refresh"},
-    {log:r=>output=JSON.parse(r.slice(7))},()=>[space],()=>assert.fail(),
+    {log:r=>{if(r.startsWith("RESULT "))output=JSON.parse(r.slice(7))}},()=>[space],()=>assert.fail(),
     ()=>({tabs:()=>[{label:"p1",url:mode==="spa_nav_hang"?base+"/oldChat":base,page}],handOff(){handoffs++},newPage(){newPages++;return mkPage(true)}}),cb=>cb())
   return {output,gotos,newPages,closed,sends,pastes,handoffs}
 }
@@ -478,6 +483,7 @@ assert.equal(arMissingTask.pastes,1)
 assert.equal(arMissingTask.sends,1)
 const arCaptcha=await autoRefreshCase("captcha_after_refresh")
 assert.equal(arCaptcha.output.error,"Google verification required")
+fs.rmSync(process.env.HOME+'/.local/state/gemini-ego/monitor-gate.json',{force:true})
 assert.equal(arCaptcha.handoffs,1)
 assert.equal(arCaptcha.sends,0)
 const arEvents=fs.readFileSync(eventsFile,"utf8").trim().split("\n").map(l=>JSON.parse(l))
@@ -487,31 +493,25 @@ assert.ok(arEvents.some(e=>e.event==="tab_auto_refresh" && e.trigger==="blank_ac
 assert.ok(arEvents.some(e=>e.event==="tab_auto_refresh" && e.trigger==="stale_controls_reload"))
 console.log("PASS automatic pre-submit tab refresh (hung renderer, dead tab replacement, blank shell, missing task button) with wrong-account and captcha guards")
 
-// Regression & Effect: thinking_level (effort) auto-check and upgrade to 高/High via 对话 mode
-// before switching to 任务 mode, with English UI, graceful degradation, existing-chat guard, and verification failure guard.
-async function thinkingLevelCase({id="",startTask=true,startModel="Neon",startLevel="低",english=false,menuHasThinking=true,stickLow=false}){
-  const labels=english?["Low","Medium","High"]:["低","中","高"]
-  let curTask=startTask,curModel=startModel,curLevel=startLevel,menuOpen=false,subOpen=false
-  let focus=0,sends=0,pastes=0,done=false,radioClicks=0,chatToggleClicks=0,escapes=0,outputs=[]
+// Regression: task-mode sends never switch to 对话/Chat or touch thinking_level (effort),
+// directly ensuring 任务 mode + Neon model on both new and existing conversations.
+async function taskModeDirectCase({id="",startTask=true,startModel="Neon"}){
+  let curTask=startTask,curModel=startModel,menuOpen=false
+  let focus=0,sends=0,pastes=0,done=false,taskClicks=0,modelClicks=0,outputs=[]
   const page={
-    url:()=>id?base+"/"+id:(done?base+"/sent-tl":base),
+    url:()=>id?base+"/"+id:(done?base+"/sent-tm":base),
     goto(){},snapshot(){},waitForSelector(){},
     waitForFunction(cb,arg,opts){if(opts?.timeout===45000)done=true},
     evaluate(cb){
       const code=cb.toString()
       if(code.includes("reCAPTCHA")) return false
       if(code.includes("const account")) return {
-        verified:true,accountEmpty:false,task:curTask,chatToggleName:id?"":(english?"Chat":"对话"),
-        model:curModel,draft:pastes?"hi-tl":"",focused:focus>=1,busy:false,
-        url:id?base+"/"+id:(done?base+"/sent-tl":base),
-        turns:done?[...(id?[{turn:"t0",prompt:"old",answer:"prev",done:true}]:[]),{turn:"t-tl",prompt:"hi-tl",answer:"ans-tl",done:true}]:(id?[{turn:"t0",prompt:"old",answer:"prev",done:true}]:[])
+        verified:true,accountEmpty:false,task:curTask,
+        model:curModel,draft:pastes?"hi-tm":"",focused:focus>=1,busy:false,
+        url:id?base+"/"+id:(done?base+"/sent-tm":base),
+        turns:done?[...(id?[{turn:"t0",prompt:"old",answer:"prev",done:true}]:[]),{turn:"t-tm",prompt:"hi-tm",answer:"ans-tm",done:true}]:(id?[{turn:"t0",prompt:"old",answer:"prev",done:true}]:[])
       }
-      if(code.includes("gem-menu-item[value=thinking_level]")) return menuOpen && !curTask && menuHasThinking
-      if(code.includes(".submenu-container gem-menu-item[role=menuitemradio]")){
-        if(!subOpen) return []
-        return labels.map((label,index)=>({index,label,checked:label===curLevel}))
-      }
-      if(code.includes("pointerEvents!==\"none\"")) return menuOpen || subOpen
+      if(code.includes("pointerEvents!==\"none\"")) return menuOpen
       if(code.includes("const labels=")) return null
       if(code.includes("Another")||code.includes("activeElement")) return true
       if(code.includes("elementFromPoint")) return {x:1,y:1}
@@ -519,74 +519,50 @@ async function thinkingLevelCase({id="",startTask=true,startModel="Neon",startLe
     },
     mouse:{move(){}},
     click(sel){
-      if(sel.includes('name="对话"') || sel.includes('name="Chat"')){chatToggleClicks++;curTask=false}
-      else if(/name="(任务|Tasks)"/.test(sel)) curTask=true
-      else if(sel.includes("bard-mode-menu-button")) menuOpen=true
-      else if(sel.includes('name*="Neon"')){curModel="Neon";menuOpen=false;subOpen=false}
-      else if(sel.includes("value=thinking_level")) subOpen=true
-      else if(sel.includes("nth=")){
-        const idx=Number(sel.split("nth=").pop())
-        radioClicks++
-        if(!stickLow) curLevel=labels[idx]
-        menuOpen=false;subOpen=false
+      if(sel.includes('name="对话"') || sel.includes('name="Chat"') || sel.includes("value=thinking_level")){
+        assert.fail("must not switch to Chat or touch thinking_level: "+sel)
       }
+      else if(sel.includes('name="任务"')){taskClicks++;curTask=true}
+      else if(sel.includes("bard-mode-menu-button")){menuOpen=true}
+      else if(sel.includes('name*="Neon"')){modelClicks++;curModel="Neon";menuOpen=false}
       else if(sel.includes("ql-editor")) focus++
       else if(sel.includes("发送")) sends++
       else assert.fail("unexpected click: "+sel)
     },
     keyboard:{
       paste(){pastes++},
-      press(key){if(key==="Escape"){escapes++;if(subOpen)subOpen=false;else menuOpen=false}}
+      press(key){if(key==="Escape") menuOpen=false}
     }
   }
-  const space={id:700+startLevel.length+(english?10:0)+(id?20:0)+(menuHasThinking?0:40)+(stickLow?60:0),name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}
+  const space={id:700+(startTask?1:2)+(startModel==="Neon"?0:10)+(id?20:0),name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}
   const exec=new (async()=>{}).constructor('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)
-  await exec(()=>[profile],()=>assert.fail("new space"),{action:"send",id,message:"hi-tl",wait:0,job:"job-tl",project:"proj-tl"},
+  await exec(()=>[profile],()=>assert.fail("new space"),{action:"send",id,message:"hi-tm",wait:0,job:"job-tm",project:"proj-tm"},
     {log:r=>outputs.push(JSON.parse(r.slice(7)))},()=>[space],()=>assert.fail(),
     ()=>({tabs:()=>[{label:"p1",url:id?base+"/"+id:base,page}],handOff(){}}),cb=>cb())
-  return {outputs,final:outputs.at(-1),sent:outputs.find(o=>o.status==="sent"),curTask,curModel,curLevel,radioClicks,chatToggleClicks,escapes,sends}
+  return {outputs,final:outputs.at(-1),sent:outputs.find(o=>o.status==="sent"),curTask,curModel,taskClicks,modelClicks,sends}
 }
-// 1. Upgrades 低 -> 高 even when tab started in 任务 mode
-const tlUp=await thinkingLevelCase({startTask:true,startLevel:"低"})
-assert.equal(tlUp.final.reply,"ans-tl")
-assert.equal(tlUp.sent.thinkingLevel,"高")
-assert.equal(tlUp.curTask,true)
-assert.equal(tlUp.curLevel,"高")
-assert.equal(tlUp.radioClicks,1)
-assert.equal(tlUp.chatToggleClicks,1)
-// 2. Idempotent when already 高 (no radio click)
-const tlKeep=await thinkingLevelCase({startTask:false,startLevel:"高"})
-assert.equal(tlKeep.final.reply,"ans-tl")
-assert.equal(tlKeep.sent.thinkingLevel,"高")
-assert.equal(tlKeep.curTask,true)
-assert.equal(tlKeep.radioClicks,0)
-assert.equal(tlKeep.chatToggleClicks,0)
-// 3. English UI + non-Neon initial model (氦 -> Neon, Medium -> High)
-const tlEn=await thinkingLevelCase({startTask:true,startModel:"氦",startLevel:"Medium",english:true})
-assert.equal(tlEn.final.reply,"ans-tl")
-assert.equal(tlEn.sent.thinkingLevel,"High")
-assert.equal(tlEn.curModel,"Neon")
-assert.equal(tlEn.curTask,true)
-assert.equal(tlEn.radioClicks,1)
-// 4. Graceful degradation if Gemini UI hides/removes thinking_level item
-const tlMissing=await thinkingLevelCase({startTask:true,menuHasThinking:false})
-assert.equal(tlMissing.final.reply,"ans-tl")
-assert.equal(tlMissing.sent.thinkingLevel,undefined)
-assert.equal(tlMissing.curTask,true)
-// 5. Existing task conversation never clicks 对话 toggle
-const tlExisting=await thinkingLevelCase({id:"existingChat",startTask:true,startLevel:"低"})
-assert.equal(tlExisting.final.reply,"ans-tl")
-assert.equal(tlExisting.chatToggleClicks,0)
-assert.equal(tlExisting.radioClicks,0)
-// 6. Unverified switch fails cleanly before paste/send
-const tlFail=await thinkingLevelCase({startTask:true,startLevel:"低",stickLow:true})
-assert.equal(tlFail.final.error,"Thinking level high not verified")
-assert.equal(tlFail.sends,0)
-const tlEvents=fs.readFileSync(eventsFile,"utf8").trim().split("\n").map(l=>JSON.parse(l))
-assert.ok(tlEvents.some(e=>e.event==="thinking_level_set" && e.from==="低" && e.to==="高"))
-assert.ok(tlEvents.some(e=>e.event==="thinking_level_set" && e.from==="Medium" && e.to==="High"))
-assert.ok(tlEvents.some(e=>e.event==="thinking_level_unavailable" && e.reason==="menu_item_missing"))
-console.log("PASS thinking_level auto-upgrade (低/Medium -> 高/High), idempotency, English UI, graceful fallback, existing-chat guard, and unverified-switch rejection")
+// 1. Already in 任务 + Neon: zero mode/model clicks, no thinkingLevel field
+const tmStay=await taskModeDirectCase({startTask:true,startModel:"Neon"})
+assert.equal(tmStay.final.reply,"ans-tm")
+assert.equal(tmStay.sent.thinkingLevel,undefined)
+assert.equal(tmStay.taskClicks,0)
+assert.equal(tmStay.modelClicks,0)
+// 2. Starts in 对话 + non-Neon: switches straight to 任务 and Neon without touching thinking_level
+const tmSwitch=await taskModeDirectCase({startTask:false,startModel:"氦"})
+assert.equal(tmSwitch.final.reply,"ans-tm")
+assert.equal(tmSwitch.sent.thinkingLevel,undefined)
+assert.equal(tmSwitch.curTask,true)
+assert.equal(tmSwitch.curModel,"Neon")
+assert.equal(tmSwitch.taskClicks,1)
+assert.equal(tmSwitch.modelClicks,1)
+// 3. Existing task conversation stays in 任务 + Neon directly
+const tmExisting=await taskModeDirectCase({id:"existingChat",startTask:true,startModel:"Neon"})
+assert.equal(tmExisting.final.reply,"ans-tm")
+assert.equal(tmExisting.taskClicks,0)
+assert.equal(tmExisting.modelClicks,0)
+const tmEvents=fs.readFileSync(eventsFile,"utf8").trim().split("\n").map(l=>JSON.parse(l))
+assert.ok(!tmEvents.some(e=>e.event==="thinking_level_set" || e.event==="thinking_level_unavailable"))
+console.log("PASS direct task-mode + Neon send without touching 对话/Chat or thinking_level")
 
 // Attachment upload, rejection rollback, pre-existing chip guard, return-to-new-chat,
 // multi-container promptTurnId aggregation, and Tree -> 代码 JSON viewer extraction.

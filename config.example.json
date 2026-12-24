@@ -4,5 +4,6 @@
   "profileName": "",
   "accountMatch": ["Ultra"],
   "model": "Neon",
-  "requireTaskMode": true
+  "requireTaskMode": true,
+  "autoApproveSafe": false
 }

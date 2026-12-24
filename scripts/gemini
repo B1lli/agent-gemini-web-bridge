@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Per-user Gemini queue. A detached worker owns each pending job."""
-import argparse, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys, time, uuid
+import argparse, fcntl, hashlib, json, os, re, signal, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -21,8 +21,28 @@ PRIORITY_CLAMP=20
 AGE_SECONDS=60              # One priority point is worth this much queueing time.
 SHARE_SECONDS=120           # One occupied slot costs a project this much (about p50 service time).
 FAIR_GRACE=60               # Below this head-of-line wait there is no contention to arbitrate.
-POLL_GAP=45                 # While sends are pending, still observe one running job this often.
-POLL_AGE_SHARE=.05         # A task that ran for t is looked at again after t/20 at the earliest.
+POLL_GAP=45                 # While runnable sends are pending, still observe one job this often.
+POLL_AGE_SHARE=.05         # Fallback poll interval grows with age, clamped between MIN and MAX.
+POLL_AGE_MIN_GAP=15
+POLL_AGE_MAX_GAP=180
+SIDEBAR_SCAN_INTERVAL=60    # At most one read-only sidebar DOM scan per minute globally.
+SIDEBAR_SCAN_FAIL_BACKOFF=30
+SIDEBAR_MAX_AGE=90
+SIDEBAR_FRESH_GRACE=45      # Defer ordinary harvest until receipt is at least this old.
+SIDEBAR_SCAN_TIMEOUT=25     # Subprocess watchdog for scan_sidebar (evaluate has no native timeout).
+WAIT_OP_TIMEOUT=120         # Hard end-to-end watchdog for shared wait/harvest holding page.lock.
+HARVEST_BACKOFF=90          # Re-open suppression if a harvested chat is still generating.
+MISSING_FRESH_FALLBACK=180  # Fallback probe interval for jobs off the top sidebar viewport.
+ZOMBIE_PROBE_AGE=1800       # Escalate verification probe priority at 30m (never auto-fails).
+RUNNING_ANOMALY_PROBE=900   # Rare sanity probe when a job reports 'running' >= 30m.
+AWAITING_GAP_MAX=300        # Exceeds POLL_AGE_MAX_GAP (180s) + latency so valid polls accumulate safely.
+AUTO_APPROVE_MAX=3          # Hard per-job cap on automatic safe-sandbox Remy confirmation approvals.
+CONFIG_FILES=[
+    Path.home()/".config/agent-gemini-web-bridge/config.json",
+    Path.home()/".config/gemini-ego/config.json",
+]
+SIDEBAR_STATES=("running","unread","needs_input","idle","unknown")
+CID_RE=re.compile(r"^[a-zA-Z0-9_-]+$")
 OCCUPIED=("sending","generating","paused","uncertain")
 TASK_LIMIT_ERROR="Gemini concurrent task limit reached"
 
@@ -45,11 +65,6 @@ def choose(rows,held,now):
     contended=now-min(r["created"] for r in rows)>=FAIR_GRACE
     return min(rows,key=lambda r:(job_score(r["created"],r["priority"],held.get(r["project"],0),contended),r["seq"]))
 
-CONFIG_FILES=[
-    Path.home()/".config/agent-gemini-web-bridge/config.json",
-    Path.home()/".config/gemini-ego/config.json",
-]
-
 def load_config():
     cfg={
         "baseUrl":"https://gemini.google.com/app",
@@ -58,6 +73,7 @@ def load_config():
         "accountMatch":["Ultra"],
         "model":"Neon",
         "requireTaskMode":True,
+        "autoApproveSafe":False,
     }
     for cfg_file in CONFIG_FILES:
         if cfg_file.exists():
@@ -83,6 +99,8 @@ def load_config():
         cfg["model"]=os.environ["GEMINI_EGO_MODEL"].strip()
     if "GEMINI_EGO_TASK_MODE" in os.environ:
         cfg["requireTaskMode"]=os.environ["GEMINI_EGO_TASK_MODE"].strip().lower() not in ("0","false","no","off")
+    if "GEMINI_EGO_AUTO_APPROVE_SAFE" in os.environ:
+        cfg["autoApproveSafe"]=os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"].strip().lower() in ("1","true","yes","on")
     return cfg
 
 def render(source):
@@ -98,7 +116,6 @@ def render(source):
         source=source.replace(name,value)
     return source
 
-
 def emit(value):
     print(json.dumps(value,ensure_ascii=False),flush=True)
 
@@ -106,16 +123,19 @@ def rate_snapshot():
     path=ROOT/"jobs.sqlite3"
     if not path.exists():
         return {}
-    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
     try:
-        now=time.time()
-        s1m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-60,)).fetchone()[0]
-        s10m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-600,)).fetchone()[0]
-        s60m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-3600,)).fetchone()[0]
-        counts=dict(conn.execute("SELECT status,count(*) FROM jobs WHERE status IN ('queued','sending','generating','paused','uncertain','verification','consent') GROUP BY status"))
-        return dict(sends1m=s1m,sends10m=s10m,sends60m=s60m,activeGenerating=counts.get("generating",0),queuedCount=counts.get("queued",0))
-    finally:
-        conn.close()
+        conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5)
+        try:
+            now=time.time()
+            s1m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-60,)).fetchone()[0]
+            s10m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-600,)).fetchone()[0]
+            s60m=conn.execute("SELECT count(*) FROM jobs WHERE sent IS NOT NULL AND created>=?",(now-3600,)).fetchone()[0]
+            counts=dict(conn.execute("SELECT status,count(*) FROM jobs WHERE status IN ('queued','sending','generating','paused','uncertain','verification','consent') GROUP BY status"))
+            return dict(sends1m=s1m,sends10m=s10m,sends60m=s60m,activeGenerating=counts.get("generating",0),queuedCount=counts.get("queued",0))
+        finally:
+            conn.close()
+    except Exception:
+        return {}
 
 def log_event(event,**fields):
     try:
@@ -249,14 +269,192 @@ def strip_attach_paths(raw):
     clean=[{k:x[k] for k in ("name","bytes","sha256") if k in x} for x in (items or [])]
     return json.dumps(clean,ensure_ascii=False) if clean else None
 
-def browser(action, cid="", wait=0, turn=None, message=None, space=None, receipt=None, reuse=False, tab=None, job=None, project=None, attachments=None, download_dir=None, download_name=None):
+def _gate_file():
+    return ROOT/"monitor-gate.json"
+
+def _atomic_json_write(path,data):
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(dir=str(ROOT),prefix="."+path.name+"-",suffix=".tmp")
+    try:
+        os.chmod(tmp,0o600)
+        with os.fdopen(fd,"w",encoding="utf-8") as f:
+            json.dump(data,f,ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+        dfd=os.open(str(ROOT),os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def read_monitor_gate():
+    """Read persisted verification/consent gate without requiring global db init.
+    Fail-closed on corrupt/unreadable monitor-gate.json so broken state never bypasses a gate."""
+    gp=_gate_file()
+    if gp.exists():
+        try:
+            d=json.loads(gp.read_text(encoding="utf-8"))
+            if isinstance(d,dict) and d.get("kind") in ("verification","consent"):
+                return d
+            return {"kind":"verification","source":"corrupt_gate_file"}
+        except (OSError,ValueError):
+            return {"kind":"verification","source":"corrupt_gate_file"}
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return None
+    try:
+        conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5)
+        try:
+            row=conn.execute("SELECT v FROM settings WHERE k='monitor_gate'").fetchone()
+            if row and row[0]:
+                if isinstance(row[0],str) and row[0].startswith("{"):
+                    d=json.loads(row[0])
+                    if isinstance(d,dict) and d.get("kind") in ("verification","consent"):
+                        return d
+                elif row[0] in ("verification","consent"):
+                    return {"kind":row[0],"source":"legacy"}
+            jrow=conn.execute("SELECT job,status FROM jobs WHERE status IN ('verification','consent') LIMIT 1").fetchone()
+            if jrow:
+                return {"kind":jrow[1],"source":"job","job":jrow[0]}
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return None
+
+def _read_gate_cleared_at():
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return 0.0
+    try:
+        conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5)
+        try:
+            row=conn.execute("SELECT v FROM settings WHERE k='gate_cleared_at'").fetchone()
+            return float(row[0]) if row and _is_num(row[0]) else 0.0
+        finally:
+            conn.close()
+    except Exception:
+        return 0.0
+
+def set_monitor_gate(kind,source,started_at=None,in_tx=False,acquire_lock=False):
+    if kind not in ("verification","consent"):
+        return None
+    def _publish():
+        # Freshness check and publication stay in the same critical section (P0-03).
+        cleared_at=_read_gate_cleared_at()
+        if started_at is not None and started_at<cleared_at:
+            return None
+        existing=read_monitor_gate()
+        if existing and existing.get("kind")==kind and existing.get("source")==source:
+            return existing
+        data={"kind":kind,"id":uuid.uuid4().hex[:12],"source":source,"at":time.time()}
+        _atomic_json_write(_gate_file(),data)
+        path=ROOT/"jobs.sqlite3"
+        if path.exists():
+            try:
+                if "db" in globals() and db is not None:
+                    if in_tx:
+                        put("monitor_gate",json.dumps(data))
+                    else:
+                        with tx():
+                            put("monitor_gate",json.dumps(data))
+                else:
+                    conn=sqlite3.connect(path,timeout=10,isolation_level=None)
+                    try:
+                        conn.execute("INSERT INTO settings(k,v) VALUES('monitor_gate',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(json.dumps(data),))
+                    finally:
+                        conn.close()
+            except Exception:
+                pass
+        return data
+    if acquire_lock:
+        ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with (ROOT/"page.lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            return _publish()
+    return _publish()
+
+def clear_monitor_gate(in_tx=False,unlink_file=True):
+    if "db" in globals() and db is not None:
+        now=time.time()
+        if in_tx:
+            put("monitor_gate",None)
+            put("gate_cleared_at",now)
+        else:
+            with tx():
+                put("monitor_gate",None)
+                put("gate_cleared_at",now)
+    if unlink_file:
+        _gate_file().unlink(missing_ok=True)
+
+def _gate_from_result(res):
+    if not isinstance(res,dict):
+        return None
+    g=res.get("gate")
+    if g in ("verification","consent"):
+        return g
+    err=res.get("error")
+    if err=="Google verification required":
+        return "verification"
+    if err=="Gemini task consent required":
+        return "consent"
+    return None
+
+def _kill_proc_group(proc,is_group=True):
+    if is_group:
+        try:
+            os.killpg(proc.pid,signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+def browser(action, cid="", wait=0, turn=None, message=None, space=None, receipt=None, reuse=False, tab=None, job=None, project=None, attachments=None, download_dir=None, download_name=None, timeout=None, tracked_cids=None, ignore_gate=False, auto_approve_safe=False, adopt_approved_turn=False, approved_card_hashes=None, on_approved=None):
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    deadline=(time.monotonic()+timeout) if (timeout is not None and timeout>0) else None
     if reuse:
-        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name)
+        if not ignore_gate and action!="diagnose":
+            gate=read_monitor_gate()
+            if gate:
+                kind=gate["kind"]
+                return dict(status="failed",gate=kind,preExistingGate=True,submitting=False,
+                            error="Google verification required" if kind=="verification" else "Gemini task consent required")
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name,timeout,tracked_cids,deadline,auto_approve_safe=auto_approve_safe,adopt_approved_turn=adopt_approved_turn,approved_card_hashes=approved_card_hashes,on_approved=on_approved)
     with (ROOT/"page.lock").open("a") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        recover_space()
-        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name)
+        if action=="scan_sidebar":
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                return dict(status="failed",error="No idle Gemini tab",sidebarReady=False)
+        elif deadline is not None:
+            while True:
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:
+                        return dict(status="failed",error=f"Browser {action} timed out after {timeout}s",submitting=False)
+                    time.sleep(.05)
+        else:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+        if not ignore_gate and action!="diagnose":
+            gate=read_monitor_gate()
+            if gate:
+                kind=gate["kind"]
+                return dict(status="failed",gate=kind,preExistingGate=True,submitting=False,
+                            error="Google verification required" if kind=="verification" else "Gemini task consent required")
+        recover_space(deadline)
+        return operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job,project,attachments,download_dir,download_name,timeout,tracked_cids,deadline,auto_approve_safe=auto_approve_safe,adopt_approved_turn=adopt_approved_turn,approved_card_hashes=approved_card_hashes,on_approved=on_approved)
 
 def release_later(space):
     """Give the page of an unclear send back once the look at it must be over."""
@@ -265,20 +463,32 @@ def release_later(space):
     due=time.time()+UNCLEAR_HOLD
     os.utime(mark,(due,due))
 
-def release_space(space,action):
+def release_space(space,action,timeout=15):
+    if timeout<=0:
+        return False
     script=f"""const id={space};const s=(await listTaskSpaces()).find(x=>x.id===id && x.profileId==={json.dumps(load_config()["profileId"])});
         if(s?.ownership==="agent"){{const t=await useTaskSpace(id);await t.finish({{keep:"all"}})}}"""
+    proc=subprocess.Popen(EGO,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          text=True,start_new_session=True)
     try:
-        done=subprocess.run(EGO,input=script,text=True,capture_output=True,timeout=60)
+        proc.communicate(input=script,timeout=timeout)
     except subprocess.TimeoutExpired:
+        _kill_proc_group(proc)
+        try:
+            proc.communicate(timeout=1)
+        except Exception:
+            pass
+        log_event("space_recovery_failed",spaceId=space,action=action)
         return False
-    log_event("space_recovered" if not done.returncode else "space_recovery_failed",spaceId=space,action=action)
-    return not done.returncode
+    log_event("space_recovered" if not proc.returncode else "space_recovery_failed",spaceId=space,action=action)
+    return not proc.returncode
 
-def recover_space():
+def recover_space(deadline=None):
     """Caller holds page.lock, so a leftover record means that its process died or could
     not give the shared page back. Without this one crash stops the whole queue: nobody can
     claim a space that still belongs to an agent. A send is left alone for inspection."""
+    def _rem():
+        return 15 if deadline is None else min(15,deadline-time.monotonic())
     for mark in ROOT.glob("release-space-*"):       # Page of an unclear send. The file time is when to act.
         space=mark.name.rsplit("-",1)[1]
         try:
@@ -287,8 +497,10 @@ def recover_space():
             continue
         if 0>age>-3600:
             continue
+        if _rem()<=0.1:
+            return
         # An old mark says nothing about who holds the space now.
-        if not space.isdigit() or abs(age)>3600 or release_space(int(space),"resolved"):
+        if not space.isdigit() or abs(age)>3600 or release_space(int(space),"resolved",timeout=_rem()):
             mark.unlink(missing_ok=True)
     path=ROOT/"held-space"
     try:
@@ -304,7 +516,7 @@ def recover_space():
             ps=subprocess.run(["ps","-o","command=","-p",str(held["pid"])],text=True,capture_output=True)
             if "ego-browser" in ps.stdout:
                 return
-        if not release_space(held["space"],held.get("action")):
+        if _rem()<=0.1 or not release_space(held["space"],held.get("action"),timeout=_rem()):
             return
     elif isinstance(held.get("space"),int):
         release_later(held["space"])
@@ -332,59 +544,144 @@ def active_chats():
     finally:
         conn.close()
 
-def operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job=None,project=None,attachments=None,download_dir=None,download_name=None):
+def active_generating_cids():
+    path=ROOT/"jobs.sqlite3"
+    if not path.exists():
+        return []
+    try:
+        conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5)
+        try:
+            return [r[0] for r in conn.execute("SELECT DISTINCT cid FROM jobs WHERE status='generating' AND cid!=''")]
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+def operate(action,cid,wait,turn,message,space,receipt,reuse,tab,job=None,project=None,attachments=None,download_dir=None,download_name=None,timeout=None,tracked_cids=None,deadline=None,auto_approve_safe=False,adopt_approved_turn=False,approved_card_hashes=None,on_approved=None):
     name=space or uuid.uuid4().hex[:16]
     cache=ROOT/"last-space"
     preferred=int(cache.read_text()) if cache.exists() and cache.read_text().isdigit() else None
     payload=dict(knownSpaces=recent_spaces(),activeChats=active_chats(),preferred=preferred,action=action,id=cid,wait=wait,turn=turn,message=message,space=name,reuse=reuse,tab=tab,job=job,project=project)
+    if tracked_cids is not None:
+        payload["trackedCids"]=tracked_cids
     if attachments:
         payload["attachments"]=[x["path"] if isinstance(x,dict) else x for x in attachments]
     if download_dir:
         payload["downloadDir"]=download_dir
     if download_name:
         payload["downloadName"]=download_name
+    if auto_approve_safe:
+        payload["autoApproveSafe"]=True
+        payload["autoApproveMax"]=AUTO_APPROVE_MAX
+    if adopt_approved_turn:
+        payload["adoptApprovedTurn"]=True
+    if approved_card_hashes:
+        payload["approvedCardHashes"]=list(approved_card_hashes)
+    if deadline is None and timeout is not None and timeout>0:
+        deadline=time.monotonic()+timeout
+    started_at=time.time()
+    use_new_session=deadline is not None
+    rem_proc=(deadline-time.monotonic()) if deadline is not None else None
+    if rem_proc is not None and rem_proc<=0.05:
+        return dict(status="failed",space=name,error=f"Browser {action} timed out after {timeout}s",submitting=False)
     source=render(SCRIPT.with_name("browser.js").read_text())
     proc=subprocess.Popen(EGO,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT,text=True)
+                          stderr=subprocess.STDOUT,text=True,start_new_session=use_new_session)
+    timed_out=False
+    timer=None
+    if use_new_session:
+        def _kill():
+            nonlocal timed_out
+            timed_out=True
+            _kill_proc_group(proc)
+        timer=threading.Timer(max(0.01,rem_proc),_kill)
+        timer.daemon=True
+        timer.start()
     payload["clientPid"]=proc.pid
-    proc.stdin.write("const args="+json.dumps(payload)+";\n"+source)
-    proc.stdin.close()
     result=None
     held=ROOT/"held-space"
     receipted=False
     space_id=None
-    for line in proc.stdout:
-        if line.startswith("CLAIMED ") and not reuse:
-            space_id=json.loads(line[8:])
-        if line.startswith("RESULT "):
-            result=json.loads(line[7:])
-            if receipt and result.get("status")=="sent":
-                receipt(result)
-                receipted=True
-                if space_id is not None:     # Nothing unclear is left to inspect on this page.
-                    held.write_text(json.dumps(dict(space=space_id,action="sent",pid=proc.pid,at=time.time())))
-    rc=proc.wait()
+    try:
+        try:
+            proc.stdin.write("const args="+json.dumps(payload)+";\n"+source)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        for line in proc.stdout:
+            if line.startswith("CLAIMED ") and not reuse:
+                space_id=json.loads(line[8:])
+            if line.startswith("GATE "):
+                g_early=json.loads(line[5:])
+                if g_early in ("verification","consent"):
+                    set_monitor_gate(g_early,action,started_at=started_at,acquire_lock=reuse)
+            if line.startswith("APPROVED ") and on_approved:
+                try:
+                    on_approved(json.loads(line[9:]))
+                except Exception:
+                    pass
+            if line.startswith("RESULT "):
+                result=json.loads(line[7:])
+                gate_kind=_gate_from_result(result)
+                if gate_kind and not result.get("preExistingGate"):
+                    # Publish gate strictly under page.lock with start timestamp (P0-03).
+                    set_monitor_gate(gate_kind,action,started_at=started_at,acquire_lock=reuse)
+                if receipt and result.get("status")=="sent":
+                    receipt(result)
+                    receipted=True
+                    if space_id is not None:     # Nothing unclear is left to inspect on this page.
+                        held.write_text(json.dumps(dict(space=space_id,action="sent",pid=proc.pid,at=time.time())))
+        rc=proc.wait()
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if timed_out:
+            _kill_proc_group(proc,is_group=use_new_session)
+    if timed_out:
+        if not reuse:
+            recover_space(deadline)
+        return dict(status="failed",space=name,error=f"Browser {action} timed out after {timeout}s")
     if rc or not result:
         if not reuse:
-            recover_space()
+            recover_space(deadline)
         return dict(status="failed",space=name,error="Browser interrupted. Inspect task space before retry.")
     actual=(result.get("tab") or {}).get("spaceId",name)
     if isinstance(actual,int) and result.get("status")!="failed":
         tmp=cache.with_suffix("."+str(os.getpid()))
         tmp.write_text(str(actual))
         tmp.replace(cache)
+    gate_kind=_gate_from_result(result)
     if result.get("status")=="failed":
         result["space"]=actual
-        if not result.get("tab") or (result.get("submitting") and not receipted) or result.get("error") in ("Google verification required","Gemini task consent required"):
+        if gate_kind:
+            # Keep held-space if handOff did not succeed so recovery knows the space state (P0-05).
+            if space_id is not None and result.get("handOffOk") is True:
+                held.unlink(missing_ok=True)
+            return result
+        if not result.get("tab") or (result.get("submitting") and not receipted):
             if space_id is not None:    # Never drop the record of a page somebody else still holds.
                 held.unlink(missing_ok=True)
             return result
-    finish=f'const t=await useTaskSpace({json.dumps(actual)});await t.finish({{keep:"all"}})'
-    cleanup=subprocess.run(EGO,input=finish,text=True,capture_output=True)
-    if cleanup.returncode:
+    rem=(deadline-time.monotonic()) if deadline is not None else 15
+    if rem<=0.1:
         result["cleanupSpace"]=actual
-    elif space_id is not None:
-        held.unlink(missing_ok=True)
+        return result
+    finish=f'const t=await useTaskSpace({json.dumps(actual)});await t.finish({{keep:"all"}})'
+    cproc=subprocess.Popen(EGO,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                           text=True,start_new_session=use_new_session)
+    try:
+        cproc.communicate(input=finish,timeout=min(10,rem) if deadline is not None else rem)
+        if cproc.returncode:
+            result["cleanupSpace"]=actual
+        elif space_id is not None:
+            held.unlink(missing_ok=True)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(cproc,is_group=use_new_session)
+        try:
+            cproc.communicate(timeout=1)
+        except Exception:
+            pass
+        result["cleanupSpace"]=actual
     return result
 
 def init():
@@ -415,7 +712,12 @@ def init():
             if "duplicate column" not in str(exc).lower():
                 raise
     # Nullable additions only: workers and CLIs from before this version ignore them.
-    for name,kind in (("origin_cid","TEXT"),("sent_at","REAL"),("polled_at","REAL"),("not_before","REAL"),("throttled","INTEGER")):
+    for name,kind in (
+        ("origin_cid","TEXT"),("sent_at","REAL"),("polled_at","REAL"),("not_before","REAL"),("throttled","INTEGER"),
+        ("retry_after","REAL"),("last_harvest_gen","INTEGER"),("idle_first_seen_gen","INTEGER"),
+        ("missing_probes","INTEGER"),("transient_streak","INTEGER"),
+        ("auto_approvals","INTEGER"),("awaiting_approve_turn","INTEGER"),("approved_cards","TEXT"),
+    ):
         if name not in cols:
             try:
                 db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -453,6 +755,65 @@ def limit():
     # Clamp on read too: a value stored by an older version must not lift the cap.
     return max(1,min(HARD_CAP,int(setting("limit",9))))
 
+def auto_approve_safe():
+    """Fail-closed opt-in policy for automatic safe-sandbox Remy confirmation approvals."""
+    env=os.environ.get("GEMINI_EGO_AUTO_APPROVE_SAFE")
+    if env is not None and env.strip()!="":
+        return env.strip().lower() in ("1","true","yes","on")
+    if "db" in globals() and db is not None:
+        stored=setting("auto_approve_safe",None)
+        if stored is not None:
+            try:
+                return int(stored)==1
+            except (TypeError,ValueError):
+                return False
+    for cfg_file in CONFIG_FILES:
+        if cfg_file.exists():
+            try:
+                saved=json.loads(cfg_file.read_text())
+                if isinstance(saved,dict) and "autoApproveSafe" in saved:
+                    return saved["autoApproveSafe"] is True
+                break
+            except Exception:
+                return False
+    return False
+
+def _approved_card_list(row):
+    try:
+        raw=row["approved_cards"]
+        items=json.loads(raw) if raw else []
+        return [str(x) for x in items if isinstance(x,str)] if isinstance(items,list) else []
+    except Exception:
+        return []
+
+def record_approval_advance(job,cid,old_turn,res,now_obs):
+    """Commit auto-approval counter and/or new turn pointer atomically with SQL cap enforcement."""
+    approved=bool(res.get("approved"))
+    adopted=bool(res.get("adoptedTurn"))
+    awaiting=bool(res.get("awaitingApproveTurn"))
+    card_hash=str(res.get("cardHash") or "").strip()
+    new_turn=res.get("turn") if (adopted and isinstance(res.get("turn"),str) and res.get("turn").strip()) else old_turn
+    with tx():
+        cur=db.execute("SELECT status,cid,turn,auto_approvals,awaiting_approve_turn,approved_cards FROM jobs WHERE job=?",(job,)).fetchone()
+        if not cur or cur["status"]!="generating" or cur["cid"]!=cid or cur["turn"]!=old_turn:
+            return False
+        cards=_approved_card_list(cur)
+        already_counted=bool(card_hash and card_hash in cards)
+        inc=1 if (approved and not already_counted) else 0
+        cur_count=int(cur["auto_approvals"] or 0)
+        if inc and cur_count>=AUTO_APPROVE_MAX:
+            return False
+        if card_hash and card_hash not in cards:
+            cards.append(card_hash)
+        next_count=cur_count+inc
+        next_await=0 if adopted else (1 if (awaiting or approved) else int(cur["awaiting_approve_turn"] or 0))
+        db.execute(
+            "UPDATE jobs SET turn=?,auto_approvals=?,awaiting_approve_turn=?,approved_cards=?,polled_at=?,retry_after=?,idle_first_seen_gen=NULL,transient_streak=0,updated=? WHERE job=? AND status='generating' AND cid=? AND turn=? AND COALESCE(auto_approvals,0)<=?",
+            (new_turn,next_count,next_await,json.dumps(cards) if cards else None,now_obs,now_obs+15,now_obs,job,cid,old_turn,AUTO_APPROVE_MAX-inc),
+        )
+        put("last_poll_at",now_obs)
+    return True
+
 def window(now=None):
     """Adaptive slot count. Absent or expired congestion evidence means the full limit."""
     now=time.time() if now is None else now
@@ -471,7 +832,11 @@ def cooldown_left(now=None):
 
 def scheduler_state():
     now=time.time()
-    return dict(hardCap=HARD_CAP,effectiveLimit=int(window(now)),cooldownSec=round(cooldown_left(now),1))
+    gate=read_monitor_gate()
+    out=dict(hardCap=HARD_CAP,effectiveLimit=int(window(now)),cooldownSec=round(cooldown_left(now),1))
+    if gate:
+        out["monitorGate"]=gate
+    return out
 
 def on_task_limit(sent_at,now,running):
     """Record one platform rejection. Caller holds a transaction. Returns True on a decrease."""
@@ -518,8 +883,10 @@ def view(row,details=False):
     return obj
 
 def unclear(now):
-    """(blocking job or None, slots). A person need not act: nothing is sent twice either way."""
-    rows=db.execute("SELECT job,status,updated,result FROM jobs WHERE status='uncertain' AND updated>?",(now-UNCLEAR_SLOT,)).fetchall()
+    """(blocking job or None, total unresolved uncertain slots).
+    UNCLEAR_HOLD only limits how long an unclear send stops new sends; occupancy is held
+    until positive reconciliation or explicit confirmed-inactive resolution."""
+    rows=db.execute("SELECT job,status,updated,result FROM jobs WHERE status='uncertain'").fetchall()
     fresh=[r for r in rows if now-r["updated"]<UNCLEAR_HOLD and not json.loads(r["result"] or "{}").get("released")]
     return (fresh[0] if fresh else None),len(rows)
 
@@ -528,6 +895,7 @@ def send_blocked(now):
     counts=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
     blocker,counts["uncertain"]=unclear(now)
     return bool(counts.get("sending") or blocker or counts.get("verification") or counts.get("consent")
+                or read_monitor_gate()
                 or sum(counts.get(s,0) for s in OCCUPIED)>=int(window(now)) or cooldown_left(now))
 
 def next_job(now):
@@ -538,7 +906,7 @@ def next_job(now):
         (b.status IN ('sending','generating','paused','uncertain') OR
          (b.status='queued' AND b.seq<j.seq))))""",(now,now+COOLDOWN_MAX)).fetchall()
     held=dict(db.execute("""SELECT project,count(*) FROM jobs
-      WHERE status IN ('sending','generating','paused') OR status='uncertain' AND updated>? GROUP BY project""",(now-UNCLEAR_SLOT,)))
+      WHERE status IN ('sending','generating','paused','uncertain') GROUP BY project"""))
     return choose(rows,held,now)
 
 def claim(job):
@@ -654,6 +1022,7 @@ def throttled(job,res):
                 # Queued follow-ups wait for the new chat instead of using the refused one.
                 db.execute("UPDATE jobs SET cid=? WHERE status='queued' AND cid=?",("pending-"+str(row["seq"]),row["cid"]))
             change(job,state,cid=cid or "",turn=None,sent=None,sent_at=None,polled_at=None,throttled=tries,
+                   retry_after=None,last_harvest_gen=None,idle_first_seen_gen=None,missing_probes=0,transient_streak=0,
                    not_before=now+cooldown_seconds(tries),result=json.dumps(dict(waitingFor=TASK_LIMIT_ERROR,attempts=tries)))
     log_event("risk_signal",signal="task_limit",status=state,job=job,project=row["project"],cid=row["cid"],attempts=tries,
               decreased=cut,running=running,**scheduler_state(),**rate_snapshot())
@@ -667,30 +1036,291 @@ def has_pending_send():
     nxt=next_job(now)
     return bool(nxt and not nxt["result"])
 
-def may_poll(job):
-    """Sends go first, but a rejection or a finished task is only visible by polling.
-    Let the least recently observed job through once per POLL_GAP. Older tasks are looked
-    at less often: opening a chat far down the sidebar can hold the page for minutes, and one
-    stuck task must not cost everybody that much between any two sends."""
-    pending=has_pending_send()
+def _is_num(v):
+    return isinstance(v,(int,float)) and not isinstance(v,bool) and v==v and abs(v)!=float("inf")
+
+def load_sidebar_state(now=None):
+    now=time.time() if now is None else now
+    path=ROOT/"sidebar-state.json"
+    if not path.exists():
+        return None
+    try:
+        data=json.loads(path.read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return None
+    if not isinstance(data,dict) or data.get("schema")!=1:
+        return None
+    gen=data.get("generation")
+    if not isinstance(gen,int) or isinstance(gen,bool) or gen<0:
+        return None
+    cap=data.get("captured_at")
+    if cap is not None and (not _is_num(cap) or cap>now+5):
+        return None
+    nxt=data.get("next_attempt_at")
+    if nxt is not None and not _is_num(nxt):
+        return None
+    items=data.get("items")
+    if not isinstance(items,dict):
+        return None
+    clean={}
+    for cid,meta in items.items():
+        if isinstance(cid,str) and CID_RE.match(cid) and isinstance(meta,dict) and meta.get("state") in SIDEBAR_STATES:
+            clean[cid]={"state":meta["state"]}
+    data=dict(data,items=clean)
+    return data
+
+def save_sidebar_state(data):
+    _atomic_json_write(ROOT/"sidebar-state.json",data)
+
+def sidebar_summary(snap,now=None):
+    now=time.time() if now is None else now
+    if not snap:
+        return None
+    items=snap.get("items") or {}
+    counts={s:0 for s in SIDEBAR_STATES}
+    for v in items.values():
+        st=v.get("state") if isinstance(v,dict) else None
+        if st in counts:
+            counts[st]+=1
+    cap=snap.get("captured_at")
+    return dict(
+        generation=snap.get("generation",0),
+        ageSec=round(now-cap,1) if isinstance(cap,(int,float)) and cap<=now+5 else None,
+        sidebarReady=bool(snap.get("sidebarReady")),
+        sidebarLoading=bool(snap.get("sidebarLoading")),
+        accountVerified=bool(snap.get("account_verified")),
+        totalItems=snap.get("totalItems",0),
+        sorryTabCount=snap.get("sorryTabCount",0),
+        blockedGate=snap.get("blockedGate"),
+        lastError=snap.get("lastError"),
+        runningCount=counts["running"],
+        unreadCount=counts["unread"],
+        needsInputCount=counts["needs_input"],
+        idleCount=counts["idle"],
+        unknownCount=counts["unknown"],
+    )
+
+def is_snapshot_fresh(snap,now):
+    if not snap or snap.get("schema")!=1 or not snap.get("account_verified") or not snap.get("sidebarReady"):
+        return False
+    if snap.get("lastError") or snap.get("blockedGate"):
+        return False
+    cap=snap.get("captured_at")
+    return _is_num(cap) and 0<=now-cap<=SIDEBAR_MAX_AGE
+
+def maybe_refresh_sidebar(force=False,return_meta=False):
+    """Refresh ROOT/sidebar-state.json at most once per SIDEBAR_SCAN_INTERVAL globally.
+    Callers MUST NOT hold poll.lock or a SQLite transaction."""
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     now=time.time()
+    cur=load_sidebar_state(now)
+    if read_monitor_gate():
+        return (cur,True) if return_meta else cur
+    if not force and cur and isinstance(cur.get("next_attempt_at"),(int,float)) and now<cur["next_attempt_at"]<=now+SIDEBAR_SCAN_INTERVAL*2:
+        return (cur,True) if return_meta else cur
+    with (ROOT/"sidebar-scan.lock").open("a") as slock:
+        try:
+            fcntl.flock(slock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return (cur,True) if return_meta else cur
+        now=time.time()
+        cur=load_sidebar_state(now)
+        if read_monitor_gate():
+            return (cur,True) if return_meta else cur
+        if not force and cur and isinstance(cur.get("next_attempt_at"),(int,float)) and now<cur["next_attempt_at"]<=now+SIDEBAR_SCAN_INTERVAL*2:
+            return (cur,True) if return_meta else cur
+        res=browser("scan_sidebar",timeout=SIDEBAR_SCAN_TIMEOUT,tracked_cids=active_generating_cids())
+        done_at=time.time()
+        err=res.get("error")
+        gate=_gate_from_result(res)
+        if res.get("status")=="ok" and res.get("accountVerified") is True and res.get("sidebarReady") is True and not gate:
+            clean_items={}
+            for cid,meta in (res.get("items") or {}).items():
+                st=meta.get("state") if isinstance(meta,dict) else None
+                if isinstance(cid,str) and CID_RE.match(cid) and st in SIDEBAR_STATES:
+                    clean_items[cid]={"state":st}
+            gen=int((cur or {}).get("generation") or 0)+1
+            snap=dict(
+                schema=1,generation=gen,captured_at=done_at,last_attempt_at=done_at,
+                next_attempt_at=done_at+SIDEBAR_SCAN_INTERVAL,account_verified=True,
+                sidebarReady=True,sidebarLoading=bool(res.get("sidebarLoading")),
+                totalItems=int(res.get("totalItems") or 0),hasAnyBadge=bool(res.get("hasAnyBadge")),
+                sorryTabCount=int(res.get("sorryTabCount") or 0),activeCid=res.get("activeCid") or "",
+                blockedGate=None,lastError=None,items=clean_items,
+            )
+            save_sidebar_state(snap)
+            sm=sidebar_summary(snap,done_at)
+            log_event("sidebar_scan",generation=gen,totalItems=sm["totalItems"],running=sm["runningCount"],
+                      unread=sm["unreadCount"],needsInput=sm["needsInputCount"],sidebarReady=sm["sidebarReady"],
+                      sidebarLoading=sm["sidebarLoading"],sorryTabCount=sm["sorryTabCount"])
+            return (snap,False) if return_meta else snap
+        if gate:
+            # Do NOT republish outside page.lock (P0-03): operate() already published under page.lock.
+            log_event("risk_signal",signal=gate,source_action="scan_sidebar",error=gate,**rate_snapshot())
+        # Failure NEVER refreshes captured_at or renews stale items.
+        snap=dict(cur or {"schema":1,"generation":0,"captured_at":None,"account_verified":False,
+                          "sidebarReady":False,"sidebarLoading":False,"totalItems":0,"hasAnyBadge":False,
+                          "sorryTabCount":0,"items":{}})
+        safe_err=gate if gate else ("scan_timeout" if "timed out" in str(err or "") else "no_healthy_tab" if err=="No healthy Gemini tab for sidebar scan" else "no_idle_tab" if err=="No idle Gemini tab" else "scan_sidebar_failed")
+        snap.update(
+            last_attempt_at=done_at,
+            next_attempt_at=done_at+SIDEBAR_SCAN_FAIL_BACKOFF,
+            sorryTabCount=int(res.get("sorryTabCount",snap.get("sorryTabCount",0)) or 0),
+            lastError=safe_err,
+        )
+        if gate:
+            snap["blockedGate"]=gate
+        save_sidebar_state(snap)
+        return (snap,False) if return_meta else snap
+
+def poll_due(row,now,cap_override=None):
+    """True when a generating job is eligible for fallback observation. Pure: never mutates DB."""
+    last=row["polled_at"]
+    if last is None or last>now:
+        return True
+    age=max(0.0,now-(row["sent_at"] or row["created"]))
+    gap=cap_override if cap_override is not None else min(POLL_AGE_MAX_GAP,max(POLL_AGE_MIN_GAP,age*POLL_AGE_SHARE))
+    return now-last>=gap
+
+def monitor_decision(row,snap,now):
+    """Decide (eligible, tier, reason, set_idle_gen, clear_idle) for one generating job."""
+    ra=row["retry_after"] if "retry_after" in row.keys() else None
+    if ra is not None and now<ra<=now+600:
+        return (False,None,"retry_backoff",None,False)
+    sent_ts=row["sent_at"] or row["created"]
+    age=max(0.0,now-sent_ts)
+    idle_gen=row["idle_first_seen_gen"] if "idle_first_seen_gen" in row.keys() else None
+    last_hgen=row["last_harvest_gen"] if "last_harvest_gen" in row.keys() else None
+    if is_snapshot_fresh(snap,now):
+        cap_at=snap["captured_at"]
+        gen=int(snap.get("generation") or 0)
+        loading=bool(snap.get("sidebarLoading"))
+        entry=(snap.get("items") or {}).get(row["cid"])
+        if entry is not None:
+            st=entry.get("state")
+            if st=="needs_input":
+                if cap_at>=sent_ts and last_hgen!=gen:
+                    return (True,0,"sidebar_needs_input",None,idle_gen is not None)
+                if age>=SIDEBAR_FRESH_GRACE and poll_due(row,now,POLL_AGE_MAX_GAP):
+                    return (True,2,"needs_input_deadline_probe",None,idle_gen is not None)
+                return (False,None,"needs_input_wait",None,idle_gen is not None)
+            if st=="running":
+                if age>=ZOMBIE_PROBE_AGE and poll_due(row,now,RUNNING_ANOMALY_PROBE):
+                    return (True,3,"stale_running_probe",None,idle_gen is not None)
+                return (False,None,"sidebar_running",None,idle_gen is not None)
+            if st=="unread":
+                if cap_at>=sent_ts+SIDEBAR_FRESH_GRACE and last_hgen!=gen:
+                    return (True,1,"sidebar_unread",None,idle_gen is not None)
+                if age>=SIDEBAR_FRESH_GRACE and poll_due(row,now,POLL_AGE_MAX_GAP):
+                    return (True,2,"unread_deadline_probe",None,idle_gen is not None)
+                return (False,None,"sidebar_grace",None,idle_gen is not None)
+            if st=="idle":
+                if not loading and cap_at>=sent_ts+SIDEBAR_FRESH_GRACE and last_hgen!=gen:
+                    if idle_gen is None or gen<idle_gen:
+                        return (False,None,"sidebar_idle_confirming",gen,False)
+                    if gen>idle_gen:
+                        return (True,2,"sidebar_idle",None,False)
+                # Bounded deadline so persistent sidebarLoading=True can NEVER starve a job forever.
+                if age>=SIDEBAR_FRESH_GRACE and poll_due(row,now,POLL_AGE_MAX_GAP):
+                    return (True,3,"idle_deadline_probe",None,False)
+                return (False,None,"sidebar_idle_wait",None,False)
+            # unknown badge falls back conservatively
+            due=poll_due(row,now)
+            return (due,3,"sidebar_unknown_fallback" if due else "fallback_wait",None,idle_gen is not None)
+        # Missing from top viewport
+        if age>=ZOMBIE_PROBE_AGE:
+            due=poll_due(row,now,POLL_AGE_MAX_GAP)
+            return (due,2,"missing_zombie_probe" if due else "missing_zombie_wait",None,idle_gen is not None)
+        if loading:
+            if age>=SIDEBAR_FRESH_GRACE and poll_due(row,now,POLL_AGE_MAX_GAP):
+                return (True,3,"loading_missing_deadline_probe",None,idle_gen is not None)
+            return (False,None,"sidebar_loading_missing",None,idle_gen is not None)
+        if age>=SIDEBAR_FRESH_GRACE and poll_due(row,now,MISSING_FRESH_FALLBACK):
+            return (True,3,"missing_fallback_probe",None,idle_gen is not None)
+        return (False,None,"missing_wait",None,idle_gen is not None)
+    due=poll_due(row,now)
+    return (due,3,"fallback_poll" if due else "fallback_wait",None,idle_gen is not None)
+
+def _select_monitor_candidate(snap,now,only_live_other=None,persist_idle=False):
+    if read_monitor_gate():
+        return None
+    sending_rows=db.execute("SELECT seq FROM jobs WHERE status='sending'").fetchall()
+    if any(only_live_other is None or worker_running(s["seq"]) for s in sending_rows):
+        return None
+    rows=db.execute("SELECT * FROM jobs WHERE status='generating'").fetchall()
+    eligible=[]
+    for r in rows:
+        if only_live_other is not None and r["job"]!=only_live_other and not worker_running(r["seq"]):
+            continue
+        ok,tier,reason,set_idle,clr_idle=monitor_decision(r,snap,now)
+        if persist_idle:
+            if set_idle is not None:
+                db.execute("UPDATE jobs SET idle_first_seen_gen=? WHERE job=? AND status='generating'",(set_idle,r["job"]))
+            elif clr_idle:
+                db.execute("UPDATE jobs SET idle_first_seen_gen=NULL WHERE job=? AND status='generating'",(r["job"],))
+        if ok:
+            # Deadline preemption (tier=-1) guarantees overdue jobs outrank recurring tier-0 badges (P0-08).
+            last_obs=r["polled_at"] if r["polled_at"] is not None else (r["sent_at"] or r["created"])
+            if now-last_obs>=POLL_AGE_MAX_GAP*2:
+                tier=-1
+            eligible.append((tier,r["polled_at"] or 0.0,r["seq"],r["job"],reason))
+    if not eligible:
+        return None
+    eligible.sort()
+    if has_pending_send():
+        last=float(setting("last_monitor_attempt_at",0) or 0)
+        if 0<=now-last<POLL_GAP:
+            return None
+    return eligible[0]
+
+def may_poll(job):
+    """Pure eligibility check (never mutates polled_at). Shares selection logic with worker."""
+    now=time.time()
+    pick=_select_monitor_candidate(load_sidebar_state(now),now,only_live_other=None,persist_idle=False)
+    return bool(pick and pick[3]==job)
+
+def try_claim_monitor(job,snap,now):
+    """Decide whether job may execute a browser wait/harvest right now. Does NOT update polled_at."""
     with tx():
-        due=[r["job"] for r in db.execute("""SELECT job FROM jobs WHERE status='generating' AND (polled_at IS NULL OR polled_at>?
-          OR ?-polled_at>=(?-coalesce(sent_at,created))*?) ORDER BY coalesce(polled_at,0),seq""",(now,now,now,POLL_AGE_SHARE))]
-        if job not in due:
-            return False
-        if pending:
-            last=db.execute("SELECT max(polled_at) FROM jobs WHERE status='generating'").fetchone()[0] or 0
-            if due[0]!=job or 0<=now-last<POLL_GAP:
-                return False
-        db.execute("UPDATE jobs SET polled_at=? WHERE job=? AND status='generating'",(now,job))
-    return True
+        pick=_select_monitor_candidate(snap,now,only_live_other=job,persist_idle=True)
+        if not pick or pick[3]!=job:
+            return None
+        fresh=is_snapshot_fresh(snap,now)
+        gen=int(snap.get("generation") or 0) if fresh else None
+        return (pick[4],gen,fresh)
+
+def mark_polled(job,cid,turn,now,harvest_gen=None,retry_after=None,bump_global=True):
+    """Record a genuine page observation matching (job, cid, turn)."""
+    with tx():
+        db.execute("""UPDATE jobs SET polled_at=?,last_harvest_gen=coalesce(?,last_harvest_gen),
+                      retry_after=?,transient_streak=0,missing_probes=0
+                      WHERE job=? AND cid=? AND turn=? AND status='generating'""",
+                   (now,harvest_gen,retry_after,job,cid,turn))
+        if bump_global:
+            put("last_monitor_attempt_at",now)
+
+def mark_monitor_failure(job,cid,turn,now,err):
+    """Back off after an infrastructure failure without consuming polled_at or POLL_GAP."""
+    with tx():
+        row=db.execute("SELECT transient_streak,missing_probes FROM jobs WHERE job=? AND cid=? AND turn=? AND status='generating'",
+                       (job,cid,turn)).fetchone()
+        if not row:
+            return
+        if err=="Chat not found in sidebar":
+            mp=(row["missing_probes"] or 0)+1
+            db.execute("UPDATE jobs SET missing_probes=?,retry_after=? WHERE job=? AND cid=? AND turn=? AND status='generating'",
+                       (mp,now+MISSING_FRESH_FALLBACK,job,cid,turn))
+        else:
+            st=(row["transient_streak"] or 0)+1
+            delay=min(15,2*st)
+            db.execute("UPDATE jobs SET transient_streak=?,retry_after=? WHERE job=? AND cid=? AND turn=? AND status='generating'",
+                       (st,now+delay,job,cid,turn))
 
 def other_generating(job):
     return bool(db.execute("SELECT 1 FROM jobs WHERE status='generating' AND job!=? LIMIT 1",(job,)).fetchone())
 
 TRANSIENT_OPEN_ERRORS=("Sidebar navigation timed out","Sidebar link obstructed")
-TRANSIENT_WAIT_SUBSTRINGS=("waitForFunction timed out","waitForSelector timed out","page.click timed out","intercepts pointer events","Browser interrupted","Page.getFrameTree","renderer is probably hung")
+TRANSIENT_WAIT_SUBSTRINGS=("waitForFunction timed out","waitForSelector timed out","page.click timed out","intercepts pointer events","Browser interrupted","Browser wait timed out","Page.getFrameTree","renderer is probably hung")
 # Retried only while "submitting" is exactly False, which means that send was never clicked.
 TRANSIENT_PRE_SUBMIT_SUBSTRINGS=("Page.getFrameTree","renderer is probably hung","matched 0 elements","waitForFunction timed out","waitForSelector timed out","page.click timed out","page.evaluate on Page","intercepts pointer events","Attachment chip not ready")
 PRE_SUBMIT_RETRIES=3
@@ -726,7 +1356,7 @@ def reconcile(job,res,received):
     row=get(job)
     tab=res["tab"]
     found=browser("reconcile",message=row["message"],wait=RECONCILE_WAIT,space=row["space"],reuse=True,tab=tab,job=job,project=row["project"])
-    if found.get("tab") and found.get("cleanupSpace") is None:
+    if found.get("tab") and not _gate_from_result(found) and found.get("cleanupSpace") is None:
         (ROOT/f"release-space-{tab['spaceId']}").unlink(missing_ok=True)     # Given back already.
     with tx():
         if get(job)["status"]!="uncertain":     # Resolved by hand meanwhile.
@@ -735,7 +1365,8 @@ def reconcile(job,res,received):
             received(dict(found,tab=tab))
             change(job,"generating",result=None)
         else:
-            finish(job,"uncertain",result=json.dumps(dict(res,released=True)))
+            was_released=bool(found.get("tab") and not _gate_from_result(found) and found.get("cleanupSpace") is None)
+            finish(job,"uncertain",result=json.dumps(dict(res,released=was_released)))
     log_event("reconciled",job=job,project=row["project"],matched=bool(found.get("matched")),cid=found.get("id"),
               draft=found.get("draft"),error=found.get("error"))
     return bool(found.get("matched"))
@@ -751,11 +1382,12 @@ def process(job,status):
         # Message and attachments stay until the task leaves the queue: Gemini reports a full
         # task quota as a reply to an accepted message, and only then can we send it again.
         change(job,"generating",cid=r["id"],turn=r["turn"],sent=json.dumps(r),origin_cid=row["cid"],
-               sent_at=time.time(),polled_at=None,not_before=None)
+               sent_at=time.time(),polled_at=None,not_before=None,
+               retry_after=None,last_harvest_gen=None,idle_first_seen_gen=None,missing_probes=0,transient_streak=0)
         db.execute("UPDATE jobs SET cid=? WHERE status='queued' AND cid=?",(r["id"],"pending-"+str(row["seq"])))
         log_event("send_ok",job=job,project=row["project"],cid=r["id"],turn=r["turn"],
                   spaceId=(r.get("tab") or {}).get("spaceId"),tab=(r.get("tab") or {}).get("label"),
-                  typedMs=r.get("typedMs"),thinkingLevel=r.get("thinkingLevel"),**att_ev,**rate_snapshot())
+                  typedMs=r.get("typedMs"),**att_ev,**rate_snapshot())
     if status=="sending":
         nav_retries=0
         msg_len=len(row["message"] or "")
@@ -781,12 +1413,18 @@ def process(job,status):
             if next_state!="sending":
                 return
         row=get(job)
-        if res.get("rateLimited") and (row["sent"] or res.get("submitting") is False):
+        if res.get("rateLimited") and (row["sent"] or res.get("submitting") is False) and (not row["sent"] or (res.get("id")==row["cid"] and res.get("turn")==row["turn"])):
             throttled(job,res)
             return
         if not row["sent"]:
             safe=res.get("submitting") is False
             err=res.get("error")
+            if res.get("preExistingGate") and res.get("submitting") is False:
+                # Gate existed before this job touched the browser: requeue cleanly without destroying payload (P0-02).
+                change(job,"queued",result=json.dumps({"waitingFor":err}))
+                log_event("send_retry",job=job,project=row["project"],error=err,msgLen=msg_len,**att_ev,**rate_snapshot())
+                time.sleep(5)
+                return
             if err=="Gemini task consent required":
                 finish(job,"consent",result=json.dumps(res))
                 log_event("risk_signal",signal="consent",job=job,project=row["project"],error=err,msgLen=msg_len,diagnostic=res.get("diagnostic"),**att_ev,**rate_snapshot())
@@ -811,7 +1449,7 @@ def process(job,status):
                 return
             row=get(job)
             res={}
-        if res.get("status") in ("completed","error","needs_input") and res.get("turn")==row["turn"] and not res.get("fetchFailed") and not undelivered(res,dl_dir):
+        if res.get("status") in ("completed","error","needs_input") and res.get("id")==row["cid"] and res.get("turn")==row["turn"] and not res.get("fetchFailed") and not undelivered(res,dl_dir):
             settle(job,res)
             log_event("wait_done",status=res["status"],job=job,project=row["project"],cid=row["cid"],
                       turn=row["turn"],error=res.get("error"),**att_ev,**rate_snapshot())
@@ -824,69 +1462,246 @@ def process(job,status):
     transient_wait_errors=0
     fetch_retries=0
     idle_since=None
+    last_awaiting_obs=None
     while True:
+        if get(job)["status"]!="generating":     # Closed from outside: nothing left to observe.
+            return
         if shared:
-            # One poll at a time may line up for the page, and it asks again when its turn comes.
-            # Otherwise a full window queues a dozen polls ahead of the send that a free slot allows.
+            if read_monitor_gate():
+                idle_since=None
+                last_awaiting_obs=None
+                time.sleep(5)
+                continue
+            # Strictly respect lock order: refresh sidebar snapshot BEFORE acquiring poll.lock.
+            snap=maybe_refresh_sidebar()
+            if read_monitor_gate():
+                idle_since=None
+                last_awaiting_obs=None
+                time.sleep(5)
+                continue
+            now_check=time.time()
+            row=get(job)
+            if row["status"]!="generating":
+                return
+            # Evaluate negative fresh sidebar evidence independently of retry_after backoff (Round-4 P0 #5).
+            if is_snapshot_fresh(snap,now_check):
+                s_item=(snap.get("items") or {}).get(row["cid"])
+                if s_item and s_item.get("state")=="running":
+                    idle_since=None
+                    last_awaiting_obs=None
+            quick=monitor_decision(row,snap,now_check)
+            if not quick[0]:
+                if quick[3] is not None:
+                    with tx():
+                        db.execute("UPDATE jobs SET idle_first_seen_gen=? WHERE job=? AND status='generating'",(quick[3],job))
+                elif quick[4]:
+                    with tx():
+                        db.execute("UPDATE jobs SET idle_first_seen_gen=NULL WHERE job=? AND status='generating'",(job,))
+                if quick[2]=="sidebar_running":
+                    idle_since=None
+                    last_awaiting_obs=None
+                time.sleep(10 if quick[2]=="sidebar_running" else 2)
+                continue
+            # Non-blocking poll.lock so competing workers never pile up behind one slow page.
+            # Accounting & settlement happen inside poll.lock so the next acquirer sees fresh state.
+            claim_info=None
+            action_done=None
             with (ROOT/"poll.lock").open("a") as turn_lock:
-                fcntl.flock(turn_lock,fcntl.LOCK_EX)
-                res=browser("wait",row["cid"],wait=0 if other_generating(job) else 10,turn=row["turn"],space=row["space"],reuse=False,job=job,project=row["project"],download_dir=dl_dir) if may_poll(job) else None
+                try:
+                    fcntl.flock(turn_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    res=None
+                else:
+                    snap=load_sidebar_state(time.time())
+                    claim_info=try_claim_monitor(job,snap,time.time())
+                    if claim_info is not None:
+                        if claim_info[0]=="stale_running_probe":
+                            log_event("running_age_anomaly",job=job,project=row["project"],cid=row["cid"],
+                                      ageSec=round(time.time()-(row["sent_at"] or row["created"]),1))
+                        adopt_turn=bool(row["awaiting_approve_turn"])
+                        allow_auto=auto_approve_safe() and (row["auto_approvals"] or 0)<AUTO_APPROVE_MAX
+                        seen_cards=_approved_card_list(row)
+                        on_app=lambda ev: record_approval_advance(job,row["cid"],row["turn"],dict(approved=True,awaitingApproveTurn=True,cardHash=ev.get("cardHash"),turn=row["turn"]),time.time()) if ev.get("id")==row["cid"] and ev.get("previousTurn")==row["turn"] else None
+                        res=browser("wait",row["cid"],wait=0 if other_generating(job) else 10,turn=row["turn"],
+                                    space=row["space"],reuse=False,job=job,project=row["project"],
+                                    download_dir=dl_dir,timeout=WAIT_OP_TIMEOUT,
+                                    auto_approve_safe=allow_auto,adopt_approved_turn=adopt_turn,
+                                    approved_card_hashes=seen_cards,on_approved=on_app)
+                        now_obs=time.time()
+                        state=res["status"]
+                        err=res.get("error")
+                        gate=_gate_from_result(res)
+                        if gate:
+                            idle_since=None
+                            last_awaiting_obs=None
+                            action_done=("gate",gate,res)
+                        elif (res.get("approved") or res.get("adoptedTurn")) and res.get("id")==row["cid"] and res.get("previousTurn")==row["turn"]:
+                            transient_wait_errors=0
+                            idle_since=None
+                            last_awaiting_obs=None
+                            record_approval_advance(job,row["cid"],row["turn"],res,now_obs)
+                            action_done=("approved",res.get("turn"),res)
+                        elif state in ("completed","error","needs_input") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
+                            if res.get("rateLimited"):
+                                throttled(job,res)
+                                return
+                            missing=undelivered(res,dl_dir)
+                            if (res.get("fetchFailed") or missing) and fetch_retries<FETCH_RETRIES:
+                                fetch_retries+=1
+                                mark_polled(job,row["cid"],row["turn"],now_obs,harvest_gen=None,bump_global=True)
+                                action_done=("fetch_retry",missing,res)
+                            else:
+                                if missing:
+                                    state="error"
+                                    res=dict(res,status=state,error=missing,deliveryMissing=True)
+                                mark_polled(job,row["cid"],row["turn"],now_obs,harvest_gen=claim_info[1],bump_global=True)
+                                settle(job,res)
+                                action_done=("settled",state,res)
+                        elif state in ("pending","generating") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
+                            transient_wait_errors=0
+                            harvest_gen=claim_info[1]
+                            use_backoff=bool(claim_info[2])
+                            mark_polled(job,row["cid"],row["turn"],now_obs,harvest_gen=harvest_gen,
+                                        retry_after=now_obs+HARVEST_BACKOFF if use_backoff else None,bump_global=True)
+                            action_done=("obs",state,res)
+                        elif state in ("pending","generating"):
+                            # Wrong-turn or wrong-cid response must NEVER advance polled_at or idle_since.
+                            err="Page changed"
+                            res=dict(status="failed",error=err)
+                            mark_monitor_failure(job,row["cid"],row["turn"],now_obs,err)
+                            idle_since=None
+                            last_awaiting_obs=None
+                            action_done=("retry",err,res)
+                        elif state=="failed" and err in ("No idle Gemini tab","Page changed","Chat not found in sidebar"):
+                            mark_monitor_failure(job,row["cid"],row["turn"],now_obs,err)
+                            change(job,"generating",result=json.dumps({"waitingFor":err,"diagnostic":res.get("diagnostic")}))
+                            idle_since=None
+                            last_awaiting_obs=None
+                            action_done=("retry",err,res)
+                        elif state=="failed" and is_transient_wait_error(err) and transient_wait_errors<5:
+                            transient_wait_errors+=1
+                            mark_monitor_failure(job,row["cid"],row["turn"],now_obs,err)
+                            change(job,"generating",result=json.dumps({"waitingFor":err,"retry":transient_wait_errors,"diagnostic":res.get("diagnostic")}))
+                            idle_since=None
+                            last_awaiting_obs=None
+                            action_done=("transient",err,res)
+                        else:
+                            change(job,"paused",result=json.dumps(res))
+                            action_done=("paused",err,res)
+                    else:
+                        res=None
             if res is None:
-                if get(job)["status"]!="generating":     # Closed from outside: nothing left to observe.
+                if get(job)["status"]!="generating":
                     return
                 time.sleep(2)
                 continue
-        else:
-            res=browser("wait",row["cid"],wait=240,turn=row["turn"],space=row["space"],reuse=True,tab=tab,job=job,project=row["project"],download_dir=dl_dir)
-        state=res["status"]
-        if state in ("completed","error","needs_input") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
-            if res.get("rateLimited"):
-                throttled(job,res)
-                return
-            # The task is done, only its text is missing: look again, never send again.
-            missing=undelivered(res,dl_dir)
-            if (res.get("fetchFailed") or missing) and fetch_retries<FETCH_RETRIES:
-                fetch_retries+=1
-                log_event("fetch_retry",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],retry=fetch_retries,error=res.get("error") or missing)
+            kind,info,res=action_done
+            if kind=="gate":
+                log_event("risk_signal",signal=info,status="generating",job=job,project=row["project"],
+                          cid=row["cid"],error=info,diagnostic=res.get("diagnostic"),**rate_snapshot())
                 time.sleep(5)
                 continue
-            if missing:
-                state="error"
-                res=dict(res,status=state,error=missing,deliveryMissing=True)
-            settle(job,res)
-            dl_sum=res.get("downloadSummary") or {}
-            dl_ev={"downloadCount":dl_sum.get("total"),"downloadOk":dl_sum.get("ok")} if dl_sum else {}
-            log_event("wait_done" if state=="completed" else "risk_signal",
-                      signal=None if state=="completed" else state,status=state,job=job,project=row["project"],
-                      cid=row["cid"],turn=row["turn"],error=res.get("error"),
-                      replyLen=len(res.get("reply") or ""),elapsedSec=round(time.time()-row["created"],1),**dl_ev,**rate_snapshot())
-            return
-        if shared and state=="failed" and res.get("error") in ("No idle Gemini tab","Page changed","Chat not found in sidebar"):
-            change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"diagnostic":res.get("diagnostic")}))
-            log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"))
-            time.sleep(5)
-            continue
-        if shared and state=="failed" and is_transient_wait_error(res.get("error")) and transient_wait_errors<5:
-            transient_wait_errors+=1
-            change(job,"generating",result=json.dumps({"waitingFor":res.get("error"),"retry":transient_wait_errors,"diagnostic":res.get("diagnostic")}))
-            log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],retry=transient_wait_errors,error=res.get("error"))
-            time.sleep(min(8,2*transient_wait_errors))
-            continue
-        if state not in ("pending","generating"):
-            change(job,"paused",result=json.dumps(res))
-            log_event("risk_signal",signal="paused",status="paused",job=job,project=row["project"],
-                      cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"),**rate_snapshot())
-            return
-        transient_wait_errors=0
+            if kind=="approved":
+                log_event("remy_auto_approved" if res.get("approved") else "remy_turn_adopted",
+                          job=job,project=row["project"],cid=row["cid"],previousTurn=row["turn"],
+                          turn=info,cardHash=res.get("cardHash"),awaitingApproveTurn=res.get("awaitingApproveTurn"))
+                time.sleep(2)
+                continue
+            if kind=="fetch_retry":
+                idle_since=None
+                last_awaiting_obs=None
+                log_event("fetch_retry",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],retry=fetch_retries,error=res.get("error") or info)
+                time.sleep(5)
+                continue
+            if kind=="settled":
+                dl_sum=res.get("downloadSummary") or {}
+                dl_ev={"downloadCount":dl_sum.get("total"),"downloadOk":dl_sum.get("ok")} if dl_sum else {}
+                log_event("wait_done" if info=="completed" else "risk_signal",
+                          signal=None if info=="completed" else info,status=info,job=job,project=row["project"],
+                          cid=row["cid"],turn=row["turn"],error=res.get("error"),
+                          replyLen=len(res.get("reply") or ""),elapsedSec=round(time.time()-row["created"],1),**dl_ev,**rate_snapshot())
+                return
+            if kind=="retry":
+                log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],error=info,diagnostic=res.get("diagnostic"))
+                time.sleep(5)
+                continue
+            if kind=="transient":
+                log_event("wait_retry",job=job,project=row["project"],cid=row["cid"],retry=transient_wait_errors,error=info)
+                time.sleep(min(8,2*transient_wait_errors))
+                continue
+            if kind=="paused":
+                log_event("risk_signal",signal="paused",status="paused",job=job,project=row["project"],
+                          cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"),**rate_snapshot())
+                return
+        else:
+            adopt_turn=bool(row["awaiting_approve_turn"])
+            allow_auto=auto_approve_safe() and (row["auto_approvals"] or 0)<AUTO_APPROVE_MAX
+            seen_cards=_approved_card_list(row)
+            on_app=lambda ev: record_approval_advance(job,row["cid"],row["turn"],dict(approved=True,awaitingApproveTurn=True,cardHash=ev.get("cardHash"),turn=row["turn"]),time.time()) if ev.get("id")==row["cid"] and ev.get("previousTurn")==row["turn"] else None
+            res=browser("wait",row["cid"],wait=240,turn=row["turn"],space=row["space"],reuse=True,tab=tab,job=job,project=row["project"],download_dir=dl_dir,
+                        auto_approve_safe=allow_auto,adopt_approved_turn=adopt_turn,
+                        approved_card_hashes=seen_cards,on_approved=on_app)
+            state=res["status"]
+            err=res.get("error")
+            gate=_gate_from_result(res)
+            if gate:
+                idle_since=None
+                last_awaiting_obs=None
+                log_event("risk_signal",signal=gate,status="generating",job=job,project=row["project"],cid=row["cid"],error=gate,**rate_snapshot())
+                time.sleep(5)
+                continue
+            if (res.get("approved") or res.get("adoptedTurn")) and res.get("id")==row["cid"] and res.get("previousTurn")==row["turn"]:
+                idle_since=None
+                last_awaiting_obs=None
+                record_approval_advance(job,row["cid"],row["turn"],res,time.time())
+                log_event("remy_auto_approved" if res.get("approved") else "remy_turn_adopted",
+                          job=job,project=row["project"],cid=row["cid"],previousTurn=row["turn"],
+                          turn=res.get("turn"),cardHash=res.get("cardHash"),awaitingApproveTurn=res.get("awaitingApproveTurn"))
+                time.sleep(2)
+                continue
+            if state in ("completed","error","needs_input") and res.get("turn")==row["turn"] and res.get("id")==row["cid"]:
+                if res.get("rateLimited"):
+                    throttled(job,res)
+                    return
+                missing=undelivered(res,dl_dir)
+                if (res.get("fetchFailed") or missing) and fetch_retries<FETCH_RETRIES:
+                    fetch_retries+=1
+                    idle_since=None
+                    last_awaiting_obs=None
+                    log_event("fetch_retry",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],retry=fetch_retries,error=res.get("error") or missing)
+                    time.sleep(5)
+                    continue
+                if missing:
+                    state="error"
+                    res=dict(res,status=state,error=missing,deliveryMissing=True)
+                settle(job,res)
+                dl_sum=res.get("downloadSummary") or {}
+                dl_ev={"downloadCount":dl_sum.get("total"),"downloadOk":dl_sum.get("ok")} if dl_sum else {}
+                log_event("wait_done" if state=="completed" else "risk_signal",
+                          signal=None if state=="completed" else state,status=state,job=job,project=row["project"],
+                          cid=row["cid"],turn=row["turn"],error=res.get("error"),
+                          replyLen=len(res.get("reply") or ""),elapsedSec=round(time.time()-row["created"],1),**dl_ev,**rate_snapshot())
+                return
+            if state not in ("pending","generating") or res.get("turn")!=row["turn"] or res.get("id")!=row["cid"]:
+                change(job,"paused",result=json.dumps(res))
+                log_event("risk_signal",signal="paused",status="paused",job=job,project=row["project"],
+                          cid=row["cid"],error=res.get("error"),diagnostic=res.get("diagnostic"),**rate_snapshot())
+                return
+        now_mono=time.monotonic()
         if not res.get("awaitingFinal"):
             idle_since=None
-        elif idle_since is None:
-            idle_since=time.monotonic()
-        elif time.monotonic()-idle_since>=AGENT_IDLE_MAX:
-            res=dict(res,status="error",error="Sub-agents stopped without a final answer")
-            settle(job,res)
-            log_event("risk_signal",signal="error",status="error",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],error=res["error"],**rate_snapshot())
-            return
+            last_awaiting_obs=None
+        elif idle_since is None or last_awaiting_obs is None or now_mono-last_awaiting_obs>AWAITING_GAP_MAX:
+            # Invalidate inactivity timer across observation gaps so absent/sparse polls never manufacture error.
+            idle_since=now_mono
+            last_awaiting_obs=now_mono
+        else:
+            last_awaiting_obs=now_mono
+            if now_mono-idle_since>=AGENT_IDLE_MAX:
+                res=dict(res,status="error",error="Sub-agents stopped without a final answer")
+                settle(job,res)
+                log_event("risk_signal",signal="error",status="error",job=job,project=row["project"],cid=row["cid"],turn=row["turn"],error=res["error"],**rate_snapshot())
+                return
         if att_objs:
             time.sleep(15 if shared and other_generating(job) else 10)
         else:
@@ -936,6 +1751,10 @@ def follow(job,seconds,submit=False):
         row=get(job)
         if submit and row["status"]=="queued":
             blocker=db.execute("SELECT job,status FROM jobs WHERE status IN ('verification','consent') LIMIT 1").fetchone() or unclear(time.time())[0]
+            if not blocker:
+                mg=read_monitor_gate()
+                if mg:
+                    blocker=dict(job="monitor_gate",status=mg["kind"])
             if blocker:
                 emit(dict(view(row),blockedBy=dict(job=blocker["job"],status=blocker["status"])))
                 return
@@ -959,7 +1778,7 @@ def main():
         return worker(sys.argv[2])
     parser=argparse.ArgumentParser()
     sub=parser.add_subparsers(dest="action",required=True)
-    for action in ("list","all","send","wait","status","read","download","job","cancel","resume","resolve","queue","config","diagnose"):
+    for action in ("list","all","send","wait","status","read","download","job","cancel","resume","resolve","queue","config","diagnose","scan","gate"):
         p=sub.add_parser(action)
         if action in ("status","read","wait","download"):
             p.add_argument("id")
@@ -986,6 +1805,10 @@ def main():
             p.add_argument("--wait",type=int,default=None if action=="send" else (300 if action=="wait" else 0))
         if action=="config":
             p.add_argument("--limit",type=int)
+            p.add_argument("--auto-approve-safe",choices=("true","false","on","off","1","0"))
+        if action=="gate":
+            p.add_argument("--clear",action="store_true")
+            p.add_argument("--confirmed-resolved",action="store_true")
         if action=="queue":
             p.add_argument("--history",action="store_true")
     a=parser.parse_args()
@@ -1007,8 +1830,29 @@ def main():
             named:known.has(s.name)||s.name?.startsWith("Gemini-"),gemini:s.recentTabTitles?.some(t=>/Google Gemini|gemini\\.google\\.com/i.test(t))}))))"""
         result=subprocess.run(EGO,input=script,text=True,capture_output=True,check=True)
         spaces=next(json.loads(line[7:]) for line in (result.stdout+"\n"+result.stderr).splitlines() if line.startswith("SPACES "))
-        emit(dict(spaces=spaces,lastProbe=previous))
+        emit(dict(spaces=spaces,lastProbe=previous,sidebarState=sidebar_summary(load_sidebar_state()),monitorGate=read_monitor_gate()))
         return
+    if a.action=="scan":
+        init()
+        snap,cached=maybe_refresh_sidebar(force=True,return_meta=True)
+        sm=sidebar_summary(snap)
+        gate=read_monitor_gate()
+        ok=bool(sm and sm.get("accountVerified") and not sm.get("lastError") and not gate)
+        emit(dict(status="ok" if ok else "failed",cached=cached,sidebarState=sm,monitorGate=gate))
+        return int(not ok)
+    if a.action=="gate":
+        init()
+        if a.clear:
+            if not a.confirmed_resolved:
+                parser.error("--confirmed-resolved is required with --clear")
+            with (ROOT/"page.lock").open("a") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                if db.execute("SELECT 1 FROM jobs WHERE status IN ('verification','consent') LIMIT 1").fetchone():
+                    parser.error("resolve blocked verification/consent jobs first")
+                clear_monitor_gate()
+            kick()
+        emit(dict(monitorGate=read_monitor_gate()))
+        return 0
     if a.action=="download":
         dl_dir=validate_download_dir(a.out)
         res=browser("download",cid,0,getattr(a,"turn",None),download_dir=dl_dir,download_name=getattr(a,"name",None))
@@ -1040,7 +1884,11 @@ def main():
             if a.limit>HARD_CAP:
                 parser.error(f"limit must not exceed {HARD_CAP}: Gemini runs at most {PLATFORM_CAP} tasks at once")
             db.execute("UPDATE settings SET v=? WHERE k='limit'",(a.limit,))
-        emit(dict(limit=limit(),sendLimit=1,**scheduler_state()))
+        if getattr(a,"auto_approve_safe",None) is not None:
+            val=1 if a.auto_approve_safe in ("true","on","1") else 0
+            with tx():
+                put("auto_approve_safe",val)
+        emit(dict(limit=limit(),sendLimit=1,autoApproveSafe=auto_approve_safe(),**scheduler_state()))
     elif a.action=="queue":
         if not a.history:
             kick()
@@ -1051,23 +1899,44 @@ def main():
             kick()
         follow(a.job,a.wait)
     else:
-        with tx():
-            row=get(a.job)
-            if a.action=="cancel":
-                if row["status"]!="queued":
-                    parser.error("only queued jobs can be cancelled")
-                finish(a.job,"cancelled")
-            elif a.action=="resolve":
-                if row["status"] not in ("uncertain","verification","consent","paused"):
-                    parser.error("only blocked jobs may be resolved")
-                finish(a.job,"closed")
-                space=json.loads(row["result"] or "{}").get("space")
-                if isinstance(space,int) and row["status"]!="paused" and not json.loads(row["result"]).get("released"):
-                    # An unclear send keeps the page for inspection. Now hand it back, or nobody ever could.
-                    # A file of its own: held-space belongs to whoever holds page.lock right now.
-                    (ROOT/f"release-space-{space}").touch()
-            elif row["status"]=="paused":
-                change(a.job,"generating",result=None)
+        unlink_gate=False
+        def _apply_other():
+            nonlocal unlink_gate
+            with tx():
+                row=get(a.job)
+                if a.action=="cancel":
+                    if row["status"]!="queued":
+                        parser.error("only queued jobs can be cancelled")
+                    finish(a.job,"cancelled")
+                elif a.action=="resolve":
+                    if row["status"] not in ("uncertain","verification","consent","paused"):
+                        parser.error("only blocked jobs may be resolved")
+                    was_status=row["status"]
+                    finish(a.job,"closed")
+                    if was_status in ("verification","consent"):
+                        cur_gate=read_monitor_gate()
+                        # Transaction-aware clearance (P0-01): DB commits first, disk gate unlinks AFTER commit.
+                        if cur_gate and cur_gate.get("source") in ("send","job","legacy") and not db.execute("SELECT 1 FROM jobs WHERE status IN ('verification','consent') LIMIT 1").fetchone():
+                            clear_monitor_gate(in_tx=True,unlink_file=False)
+                            unlink_gate=True
+                    space=json.loads(row["result"] or "{}").get("space")
+                    if isinstance(space,int) and row["status"]!="paused" and not json.loads(row["result"]).get("released"):
+                        # An unclear send keeps the page for inspection. Now hand it back, or nobody ever could.
+                        # A file of its own: held-space belongs to whoever holds page.lock right now.
+                        (ROOT/f"release-space-{space}").touch()
+                elif row["status"] in ("paused","needs_input"):
+                    was_needs=row["status"]=="needs_input"
+                    change(a.job,"generating",result=None)
+                    if was_needs:
+                        db.execute("UPDATE jobs SET awaiting_approve_turn=1,retry_after=NULL WHERE job=?",(a.job,))
+            if unlink_gate:
+                _gate_file().unlink(missing_ok=True)
+        if a.action=="resolve":
+            with (ROOT/"page.lock").open("a") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                _apply_other()
+        else:
+            _apply_other()
         if a.action!="cancel":
             kick()
         emit(view(get(a.job),True))
