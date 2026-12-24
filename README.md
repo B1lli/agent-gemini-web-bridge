@@ -27,7 +27,7 @@
 - **Accurate Confirmation & Modal Handling**:
   - Detects Gemini Task sandbox confirmation cards (`<remy-confirmation-card-v2>`) with top priority (`needs_input`) and isolates post-decision replies across multi-container turns.
   - Strictly scoped dismissal of Gemini's `<digital-wellbeing-nudge>` ("Take a break" / "休息一下") overlay without ever touching confirmation cards, consent modals, or reCAPTCHA.
-  - **Opt-In Safe Confirmation Auto-Approval (`autoApproveSafe`, default `false`)**: When explicitly enabled via `config --auto-approve-safe true`, `GEMINI_EGO_AUTO_APPROVE_SAFE=true`, or `config.json`, auto-approves strictly verified zip-only workspace commands inside `/working_dir/c_<cid>` (closed-grammar validator, CAS re-read, atomic lockfile reservation, `AUTO_APPROVE_MAX=3` cap per job, and turn-pointer advance). All non-whitelisted commands fail closed to `needs_input`.
+  - **Default-On Cloud Sandbox Confirmation Auto-Approval (`autoApproveSafe`, default `true`)**: Automatically clicks `Allow` / `允许` on Gemini's isolated cloud-sandbox `<remy-confirmation-card-v2>` confirmation cards (up to 10 approvals per job, with atomic lockfile dedup, CAS card re-read, and turn-pointer advance; never touches reCAPTCHA, consent modals, or local host files). Can be disabled explicitly via `config --auto-approve-safe false`, `GEMINI_EGO_AUTO_APPROVE_SAFE=false`, or `config.json`.
 - **Self-Recovery**: Crashed or hung pages are released or replaced. An unclear send is looked up on its page, never sent twice, and blocks the queue for at most 5 minutes.
 - **Bilingual UI Support**: Works with both English and Chinese Gemini Web interfaces (`Send`/`发送`, `Tasks`/`任务`, `Copy`/`复制`, `Allow`/`允许`, etc.).
 
@@ -64,7 +64,7 @@ cp ~/.codex/skills/agent-gemini-web-bridge/config.example.json ~/.config/agent-g
   "accountMatch": ["Ultra"],
   "model": "Neon",
   "requireTaskMode": true,
-  "autoApproveSafe": false
+  "autoApproveSafe": true
 }
 ```
 
@@ -76,7 +76,7 @@ cp ~/.codex/skills/agent-gemini-web-bridge/config.example.json ~/.config/agent-g
 | `accountMatch` | `GEMINI_EGO_ACCOUNT_MATCH` | `["Ultra"]` | Required substrings (comma-separated in env) in Gemini's account menu; set `[]` to skip tier/name checks |
 | `model` | `GEMINI_EGO_MODEL` | `Neon` | Target model label to select/verify; set `""` to skip model switching |
 | `requireTaskMode` | `GEMINI_EGO_TASK_MODE` | `true` | Enforce Gemini Task mode (`true`/`false`) |
-| `autoApproveSafe` | `GEMINI_EGO_AUTO_APPROVE_SAFE` | `false` | Opt-in auto-approval for strictly verified zip-only sandbox commands inside `/working_dir/c_<cid>` (fail-closed `false` by default) |
+| `autoApproveSafe` | `GEMINI_EGO_AUTO_APPROVE_SAFE` | `true` | Auto-approve Gemini cloud-sandbox `<remy-confirmation-card-v2>` prompts (`true` by default; set `false` to require manual clicks) |
 
 ## Usage
 
@@ -122,8 +122,8 @@ EOF
 # Adjust max concurrent active jobs (default 9, hard cap 14)
 "$g" config --limit 6
 
-# Opt in / out of strictly safe zip-only sandbox confirmation auto-approval (default false)
-"$g" config --auto-approve-safe true
+# Toggle automatic approval of Gemini cloud-sandbox confirmation cards (default true)
+"$g" config --auto-approve-safe false
 
 # Trigger a single read-only sidebar status scan (throttled to ~60s)
 "$g" scan

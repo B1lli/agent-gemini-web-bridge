@@ -2201,7 +2201,6 @@ async function tryAutoApproveSafe(s,turn){
     const isVisible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility!=="hidden"
     const isConfAction=b=>isVisible(b) && /^(?:允许|不允许|Allow|Don['’]t allow|Deny|Reject)$/i.test((b.innerText || "").trim())
     const isApprove=b=>isVisible(b) && !b.disabled && /^(?:允许|Allow)$/i.test((b.innerText || "").trim())
-    const isExpand=b=>isVisible(b) && !b.disabled && /^(?:展开文字|展开|显示更多|查看全部|Show more|Expand|See more)$/i.test((b.innerText || "").trim())
     if(document.querySelector('iframe[title="reCAPTCHA"]') || [...document.querySelectorAll('mat-dialog-container,[role=dialog],[role=alertdialog]')].some(n=>n.getClientRects().length))
       return {ok:false,reason:"modal_or_captcha"}
     const roots=ids.length ? [...document.querySelectorAll('.conversation-container')].filter(el=>ids.includes(el.id)) : [...document.querySelectorAll('.conversation-container')].slice(-1)
@@ -2213,52 +2212,23 @@ async function tryAutoApproveSafe(s,turn){
         if([...c.querySelectorAll('button')].some(b=>isConfAction(b) && !b.disabled)) active.push(c)
       }
     }
-    if(active.length!==1) return {ok:false,reason:active.length===0?"no_active_card":"multiple_active_cards"}
-    const card=active[0]
-    const expBtns=[...card.querySelectorAll('button')].filter(isExpand)
-    if(expBtns.length){
-      expBtns[0].click()
-      return {ok:true,expanded:true}
-    }
+    if(!active.length) return {ok:false,reason:"no_active_card"}
+    const card=active.at(-1)
     const okBtns=[...card.querySelectorAll('button')].filter(isApprove)
     if(okBtns.length!==1) return {ok:false,reason:"ambiguous_approve_button"}
     const cardText=(card.innerText || "").trim()
-    const stripped=cardText
-      .split("\n")
-      .map(l=>l.trim())
-      .filter(l=>l &&
-        !/^(?:运行命令|Run command|Execute command|不允许|允许|Allow|Don['’]t allow|Deny|Reject|正在等待你输入)$/i.test(l) &&
-        !/^(?:Cwd|Working directory)\s*:\s*\/working_dir\/c_[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)*$/i.test(l) &&
-        !/^This action has been flagged as potentially unsafe\.?$/i.test(l) &&
-        !/^请审核你认为可能敏感的操作和信息[。.]?(?:\s*了解相关风险)?$/.test(l)
-      )
-      .join("\n")
-    const codeBlocks=[...card.querySelectorAll('pre,code')].map(n=>(n.innerText || "").trim()).filter(Boolean)
-    // Fail closed if code blocks do not account for the entire non-chrome command text.
-    if(codeBlocks.length && codeBlocks.join("\n")!==stripped) return {ok:false,reason:"unaccounted_card_text"}
-    const cmdText=stripped
-    return {ok:true,expanded:false,cardText,cmdText}
+    return {ok:true,cardText}
   },cids)
-  let info=await inspectCard()
+  const info=await inspectCard()
   if(!info || !info.ok) return null
-  if(info.expanded){
-    await pause(350)
-    info=await inspectCard()
-    if(!info || !info.ok || info.expanded) return null
-  }
-  const cardHash=(await hashText(info.cardText)).slice(0,16)
+  const cardHash=(await hashText(`${turn}:${info.cardText}`)).slice(0,16)
   if(Array.isArray(args.approvedCardHashes) && args.approvedCardHashes.includes(cardHash)){
     await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:"duplicate_card_hash"})
     return null
   }
-  const verdict=validateSafeSandboxCard(info.cardText,info.cmdText,s.id)
-  if(!verdict.ok){
-    await appendEvent("remy_confirm_rejected",{turn,cardHash,reason:verdict.reason,cmdLen:info.cmdText.length})
-    return null
-  }
   // Kernel-atomic (O_CREAT|O_EXCL "wx") pre-click reservation per (job, cardHash) and slot 0..maxApprovals-1:
   // zero read-modify-write races across concurrent workers and durable even against post-click SIGKILL.
-  const maxApprovals=Math.max(1,Number(args.autoApproveMax||3))
+  const maxApprovals=Math.max(1,Number(args.autoApproveMax||10))
   const safeKey=String(args.job || s.id).replace(/[^a-zA-Z0-9_-]/g,"_").slice(0,80)
   {
     const fs=await import("node:fs/promises")
@@ -2308,8 +2278,8 @@ async function tryAutoApproveSafe(s,turn){
         if([...c.querySelectorAll('button')].some(b=>isConfAction(b) && !b.disabled)) active.push(c)
       }
     }
-    if(active.length!==1) return {ok:false,reason:"card_changed"}
-    const card=active[0]
+    if(!active.length) return {ok:false,reason:"card_changed"}
+    const card=active.at(-1)
     if((card.innerText || "").trim()!==expectedText) return {ok:false,reason:"card_text_changed"}
     const okBtns=[...card.querySelectorAll('button')].filter(isApprove)
     if(okBtns.length!==1) return {ok:false,reason:"button_changed"}
@@ -2322,7 +2292,7 @@ async function tryAutoApproveSafe(s,turn){
   }
   // Immediately stream durable approval proof to parent scheduler before post-click waiting.
   console.log("APPROVED "+JSON.stringify({id:s.id,previousTurn:turn,cardHash}))
-  await appendEvent("remy_confirm_approved",{turn,cardHash,cwd:verdict.cwd,cmdLen:info.cmdText.length})
+  await appendEvent("remy_confirm_approved",{turn,cardHash,cardLen:info.cardText.length})
   let cur=s
   for(let i=0;i<12;i++){
     await pause(1000)

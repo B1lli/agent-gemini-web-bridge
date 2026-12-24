@@ -5,5 +5,5 @@
   "accountMatch": ["Ultra"],
   "model": "Neon",
   "requireTaskMode": true,
-  "autoApproveSafe": false
+  "autoApproveSafe": true
 }

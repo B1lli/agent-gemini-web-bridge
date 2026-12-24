@@ -305,19 +305,19 @@ def test_auto_approve_safe_config_and_turn_advance():
     g.db.execute("DELETE FROM jobs")
     g.db.execute("DELETE FROM settings WHERE k != 'limit'")
     os.environ.pop("GEMINI_EGO_AUTO_APPROVE_SAFE", None)
-    # Fail-closed opt-in: default False, typo env False, string "false" config False, explicit true True.
-    assert g.auto_approve_safe() is False
-    os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"] = "flase"
-    assert g.auto_approve_safe() is False
-    os.environ.pop("GEMINI_EGO_AUTO_APPROVE_SAFE", None)
-    r_on = subprocess.run([sys.executable, "-B", str(CLI), "config", "--auto-approve-safe", "true"], capture_output=True, text=True)
-    assert r_on.returncode == 0 and json.loads(r_on.stdout)["autoApproveSafe"] is True
+    # Default-on auto-approve for Remy cloud sandbox cards; explicit opt-out via env/CLI/config works.
     assert g.auto_approve_safe() is True
-    os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"] = "0"
+    os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"] = "false"
     assert g.auto_approve_safe() is False
     os.environ.pop("GEMINI_EGO_AUTO_APPROVE_SAFE", None)
     r_off = subprocess.run([sys.executable, "-B", str(CLI), "config", "--auto-approve-safe", "false"], capture_output=True, text=True)
     assert r_off.returncode == 0 and json.loads(r_off.stdout)["autoApproveSafe"] is False
+    assert g.auto_approve_safe() is False
+    os.environ["GEMINI_EGO_AUTO_APPROVE_SAFE"] = "1"
+    assert g.auto_approve_safe() is True
+    os.environ.pop("GEMINI_EGO_AUTO_APPROVE_SAFE", None)
+    r_on = subprocess.run([sys.executable, "-B", str(CLI), "config", "--auto-approve-safe", "true"], capture_output=True, text=True)
+    assert r_on.returncode == 0 and json.loads(r_on.stdout)["autoApproveSafe"] is True
     # Turn-pointer advance commits new turn + deduplicates cardHash + enforces AUTO_APPROVE_MAX in SQL.
     now = time.time()
     insert(g, "aa1", "caa1")
@@ -330,21 +330,25 @@ def test_auto_approve_safe_config_and_turn_advance():
     assert ok2 is True and g.get("aa1")["auto_approvals"] == 2 and g.get("aa1")["awaiting_approve_turn"] == 1
     ok3 = g.record_approval_advance("aa1", "caa1", "t2", {"approved": True, "adoptedTurn": True, "turn": "t3", "cardHash": "h2"}, now + 10)
     assert ok3 is True and g.get("aa1")["turn"] == "t3" and g.get("aa1")["auto_approvals"] == 2 and g.get("aa1")["awaiting_approve_turn"] == 0
-    # 3rd approval succeeds; 4th approval is REJECTED by SQL cap (AUTO_APPROVE_MAX=3)!
-    assert g.record_approval_advance("aa1", "caa1", "t3", {"approved": True, "adoptedTurn": True, "turn": "t4", "cardHash": "h3"}, now + 12) is True
-    assert g.get("aa1")["auto_approvals"] == 3
-    assert g.record_approval_advance("aa1", "caa1", "t4", {"approved": True, "adoptedTurn": True, "turn": "t5", "cardHash": "h4"}, now + 14) is False
-    assert g.get("aa1")["turn"] == "t4" and g.get("aa1")["auto_approvals"] == 3
+    # Approvals succeed up to AUTO_APPROVE_MAX, and next approval is REJECTED by SQL cap!
+    cur_t = "t3"
+    for idx in range(3, g.AUTO_APPROVE_MAX + 1):
+        nxt_t = f"t{idx + 1}"
+        assert g.record_approval_advance("aa1", "caa1", cur_t, {"approved": True, "adoptedTurn": True, "turn": nxt_t, "cardHash": f"h{idx}"}, now + 10 + idx) is True
+        cur_t = nxt_t
+    assert g.get("aa1")["auto_approvals"] == g.AUTO_APPROVE_MAX
+    assert g.record_approval_advance("aa1", "caa1", cur_t, {"approved": True, "adoptedTurn": True, "turn": "t_over", "cardHash": "h_over"}, now + 30) is False
+    assert g.get("aa1")["turn"] == cur_t and g.get("aa1")["auto_approvals"] == g.AUTO_APPROVE_MAX
     # Wrong old_turn or cid fails closed without mutating row.
-    assert g.record_approval_advance("aa1", "caa1", "wrong_t", {"adoptedTurn": True, "turn": "t6"}, now + 15) is False
-    assert g.get("aa1")["turn"] == "t4"
+    assert g.record_approval_advance("aa1", "caa1", "wrong_t", {"adoptedTurn": True, "turn": "t_bad"}, now + 31) is False
+    assert g.get("aa1")["turn"] == cur_t
     # Resume on needs_input returns to generating with awaiting_approve_turn=1.
     insert(g, "ni1", "cni1", status="needs_input", result='{"status":"needs_input"}')
     r_res = subprocess.run([sys.executable, "-B", str(CLI), "resume", "ni1"], capture_output=True, text=True)
     assert r_res.returncode == 0, r_res.stderr
     row_ni = g.get("ni1")
     assert row_ni["status"] == "generating" and row_ni["awaiting_approve_turn"] == 1
-    print("PASS auto-approve config, fail-closed opt-in, turn-pointer advance, SQL cap & dedup, and needs_input resume")
+    print("PASS auto-approve config (default-on + opt-out), turn-pointer advance, SQL cap & dedup, and needs_input resume")
 
 
 test_strict_cap_no_ttl_and_uncertain_never_expires()
