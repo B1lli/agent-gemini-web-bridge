@@ -353,6 +353,7 @@ async function acquire(){
       handle.openedBy=t.openedBy
       await clearEditor(t.page,normalize(s.draft))
       p=t.page
+      await clearAttachments()
       const after=await state(null)
       if(canLeave(after) || (args.action!=="send" && args.id===after.id)){
         await clearDraftTrack(tkey,info.isAgent)
@@ -1813,7 +1814,7 @@ async function clearAttachments(expectedMax=0){
     }
     await p.evaluate(()=>{
       const root=document.querySelector('input-area-v2, .input-area-container, .input-area') || document
-      const btns=[...root.querySelectorAll('uploader-file-preview button, file-preview button, [data-test-id*="file-preview"] button, [aria-label*="移除"], [aria-label*="Remove"]')]
+      const btns=[...root.querySelectorAll('uploader-file-preview button, file-preview button, [data-test-id*="file-preview"] button, [aria-label*="移除"], [aria-label*="Remove"], [aria-label^="close "]')]
       for(const b of btns){ if(b.getClientRects().length) b.click() }
     })
     await pause(300)
@@ -2032,7 +2033,20 @@ async function send(s) {
   }
   check(!(await guard()).draft.trim(),"Existing draft")
   const attachList=Array.isArray(args.attachments)?args.attachments:[]
-  check((await inspectAttachments()).chipCount===0,"Existing attachment")
+  let preAtt=await inspectAttachments()
+  if(preAtt.chipCount>0 && handle?.openedBy==="agent" && !submitting){
+    const cleared=await clearAttachments()
+    preAtt=await inspectAttachments()
+    if(preAtt.chipCount>0 && !args.id){
+      await reloadTab(p,base,"stale_attachment_reload",{chipCount:preAtt.chipCount})
+      s=await state(s.id)
+      preAtt=await inspectAttachments()
+    }
+    if(preAtt.chipCount===0){
+      await appendEvent("stale_attachment_cleared",{clearedByClick:cleared,url:s.url})
+    }
+  }
+  check(preAtt.chipCount===0,"Existing attachment")
   const prevIds=s.turns.flatMap(t=>t.containerIds||(t.turn?[t.turn]:[]))
   let selfPasted=false,selfAttached=false
   const avSend=await availability()

@@ -1394,3 +1394,56 @@ async function sidebarNavReloadSuite(){
   console.log("PASS wedged sidebar nav reload (agent-only), early-stop expand, and scan_sidebar freshest-tab selection")
 }
 await sidebarNavReloadSuite()
+
+// Regression: residual attachment chip on agent-owned tab is cleared (or reloaded on new chat) before send,
+// while user-owned tab NEVER touches existing attachments and fails closed with "Existing attachment".
+async function staleAttachmentSuite(){
+  fs.rmSync(os.homedir()+"/.local/state/gemini-ego/availability.json",{force:true})
+  fs.rmSync(os.homedir()+"/.local/state/gemini-ego/monitor-gate.json",{force:true})
+  async function attCase({openedBy="agent",stubborn=false}){
+    let chips=1,clearClicks=0,reloads=0,draft="",sent=false,out
+    const page={
+      url:()=>sent?base+"/new1":base,
+      goto(u){reloads++;chips=0;draft=""},
+      snapshot(){},waitForSelector(){},waitForFunction(){},
+      mouse:{move(){},click(){}},
+      keyboard:{paste(v){draft=v}},
+      setInputFiles(){chips=1},
+      click(sel){if(sel.includes("发送")||sel.includes("Send")){sent=true;draft=""}},
+      evaluate(cb){
+        const c=cb.toString()
+        if(c.includes("reCAPTCHA")||c.includes("digital-wellbeing-nudge")||c.includes("const labels=")) return false
+        if(c.includes("const account")) return {
+          verified:true,task:true,model:"Neon",draft,focused:true,busy:false,
+          url:sent?base+"/new1":base,
+          turns:sent?[{turn:"t-new",prompt:"hello",answer:"ok",done:true}]:[]
+        }
+        if(c.includes("uploader-file-preview button")){clearClicks++;if(!stubborn)chips=0;return undefined}
+        if(c.includes("chipCount:chips.length")) return {chipCount:chips,alerts:[],busy:false}
+        if(c.includes("accept*=\".zip\"")) return 'input[type=file][accept*=".zip"]'
+        if(c.includes("elementFromPoint")) return {x:1,y:1}
+        if(c.includes("Another")||c.includes("activeElement")) return true
+        if(c.includes("innerText")) return draft
+        return false
+      }
+    }
+    await new Fn('profiles','createTaskSpace','args','console','listTaskSpaces','useTaskSpace','claimTaskSpace','setTimeout',source)(
+      ()=>[profile],()=>assert.fail("no new"),
+      {action:"send",id:"",message:"hello",attachments:["/tmp/a.zip"],wait:0,preferred:7,clientPid:99},
+      {log:r=>{if(r.startsWith("RESULT "))out=JSON.parse(r.slice(7))}},
+      ()=>[{id:7,name:"",profileId:profile.id,ownership:"user",recentTabTitles:["Google Gemini"]}],
+      ()=>assert.fail(),
+      ()=>({tabs:()=>[{label:"p449",openedBy,url:base,page}]}),
+      cb=>cb()
+    )
+    return {out,clearClicks,reloads,sent}
+  }
+  const a1=await attCase({openedBy:"agent",stubborn:false})
+  assert.deepEqual([a1.clearClicks,a1.reloads,a1.sent,a1.out.status],[1,0,true,"completed"])
+  const a2=await attCase({openedBy:"agent",stubborn:true})
+  assert.deepEqual([a2.clearClicks,a2.reloads,a2.sent,a2.out.status],[1,1,true,"completed"])
+  const u1=await attCase({openedBy:"unknown",stubborn:false})
+  assert.deepEqual([u1.clearClicks,u1.reloads,u1.sent,u1.out.error],[0,0,false,"Existing attachment"])
+  console.log("PASS stale attachment auto-clear / reload on agent tab, fail-closed on user tab")
+}
+await staleAttachmentSuite()
