@@ -125,7 +125,7 @@ EOF
 # Toggle automatic approval of Gemini cloud-sandbox confirmation cards (default true)
 "$g" config --auto-approve-safe false
 
-# Trigger a single read-only sidebar status scan (throttled to ~60s)
+# Trigger a single read-only sidebar status scan (throttled to ~12s)
 "$g" scan
 
 # Inspect or clear a verification/consent monitor gate after manual browser resolution
